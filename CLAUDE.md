@@ -184,6 +184,14 @@ texto (o app mostra o texto para copiar). Testes de gravação usam cliente `-1`
 **Nota fiscal** (`contatos.NotaFiscal` = `COM_CPF`/`SEM_CPF`/vazio, permanente; `contatos.NFEmitidaNoCiclo` = mês do ciclo em que a NF foi
 emitida, **expira sozinha** no ciclo seguinte, como `NaoCobrarNoCiclo`). A view expõe `NotaFiscal`, `NFStatus` (NULL|PENDENTE|EMITIDA) e
 `TemCPF` (só sim/não — **o CPF não sai na view**, o Metabase lê esse dataset). Marcar "emitida" em quem não tem NF configurada é ignorado.
+**Bug achado no primeiro uso real (01/10/2026)**: quem paga a sessão na hora some de `cobranca_pendencias`
+(não deve mais nada) e por isso sumia da tela antes de a NF ser marcada — 6 dos 16 clientes com NF configurada
+já tinham quitado Setembro e ficaram invisíveis. Corrigido com uma view **independente da dívida**:
+`cobranca_notas_fiscais` (aba "Notas fiscais" no app) lista todo cliente com `NotaFiscal` configurada que teve
+sessão no **mês-calendário do ciclo** (qualquer `Status` — pago, aberto, parcial), não só quem ainda deve. Ao
+contrário de `cobranca_pendencias`/`cobranca_sessoes`, o escopo aqui **não é cumulativo** (não junta meses
+anteriores em aberto): NF é sobre serviço prestado naquele mês, não sobre dívida acumulada. `repo.notas_fiscais()`
+e os mesmos `definir_nf_emitida`/ciclo atual de sempre.
 **Backup das tabelas do app**: tarefa `backup_tabelas_do_app` da DAG (ramo paralelo) exporta `FisioVet_App` em Parquet para
 `gs://gerolin_etl/_backup/FisioVet_App/AAAA-MM-DD/` a cada execução (retenção 90 dias por regra de ciclo de vida; restauração testada —
 ver `gcp_setup/README.md`, seção 5). Essas tabelas são o trabalho do usuário e não são refeitas pelo pipeline.

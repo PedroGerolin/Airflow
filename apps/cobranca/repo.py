@@ -27,6 +27,7 @@ T_HISTORICO = f"`{PROJECT}.FisioVet_App.ciclos_historico`"
 T_CICLOS = f"`{PROJECT}.FisioVet_App.ciclos`"
 V_PENDENCIAS = f"`{PROJECT}.FisioVet_Analytics.cobranca_pendencias`"
 V_SESSOES = f"`{PROJECT}.FisioVet_Analytics.cobranca_sessoes`"
+V_NOTAS_FISCAIS = f"`{PROJECT}.FisioVet_Analytics.cobranca_notas_fiscais`"
 T_CLIENTS = f"`{PROJECT}.FisioVet.clients`"
 T_ANIMALS = f"`{PROJECT}.FisioVet.animals`"
 
@@ -329,6 +330,14 @@ def fila(client) -> pd.DataFrame:
         ORDER BY CASE EstadoFila WHEN 'A_COBRAR' THEN 1 WHEN 'COBRADO' THEN 2
                                  WHEN 'NAO_COBRAR_NO_CICLO' THEN 3 ELSE 4 END,
                  TotalEmAberto DESC, NomeCliente""").to_dataframe()
+
+
+def notas_fiscais(client) -> pd.DataFrame:
+    """Quem precisa de NF no mes do ciclo atual, pago ou nao — ao contrario de fila(), que so mostra quem ainda
+    deve. E assim que um cliente que paga na hora continua visivel para voce emitir a nota dele."""
+    return _q(client, f"""
+        SELECT * FROM {V_NOTAS_FISCAIS}
+        ORDER BY NFStatus DESC, Quitado, NomeCliente""").to_dataframe()
 
 
 def sessoes_cliente(client, codigo: int) -> pd.DataFrame:

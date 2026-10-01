@@ -63,6 +63,11 @@ def _envios_ciclo(_c, mes):
     return repo.envios_do_ciclo(_c, mes)
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _notas_fiscais(_c):
+    return repo.notas_fiscais(_c)
+
+
 def avisar(texto: str):
     """Guarda uma mensagem para aparecer depois do proximo rerun (st.rerun apaga o que foi mostrado antes)."""
     st.session_state["aviso"] = texto
@@ -542,6 +547,72 @@ def nf_historico(linha) -> str:
     return f"{'com CPF' if nf == 'COM_CPF' else 'sem CPF'} — {'emitida' if linha['NFEmitida'] else 'NÃO emitida'}"
 
 
+def montar_tabela_nf(nf: pd.DataFrame) -> pd.DataFrame:
+    return pd.DataFrame({
+        "Cliente": nf["NomeCliente"],
+        "Animais": nf["Animais"].fillna("").str.replace(", ", " / ", regex=False),
+        "Contato": nf["NomeContato"],
+        "WhatsApp": nf["TelefoneWhatsapp"].map(repo.formatar_telefone),
+        "Sessões no mês": nf["QtdSessoes"],
+        "Valor do mês": nf["ValorTotal"].map(repo.brl),
+        "Situação": nf["Quitado"].map({True: "Pago", False: "Ainda deve"}),
+        "NF": nf["NotaFiscal"].map({"COM_CPF": "com CPF", "SEM_CPF": "sem CPF"}),
+        "Status NF": nf["NFStatus"].map({"PENDENTE": "Pendente", "EMITIDA": "Emitida"}),
+    })
+
+
+def aba_notas_fiscais(c, ciclo):
+    if not ciclo:
+        st.info("Inicie a cobrança de um mês no menu à esquerda para ver quem precisa de nota fiscal.")
+        return
+
+    nf = _notas_fiscais(c)
+    if nf.empty:
+        st.info(f"Nenhum cliente com nota fiscal configurada teve sessão em {repo.nome_mes(ciclo)}. "
+                "Configure a nota fiscal na aba Contatos.")
+        return
+
+    st.caption("Mostra quem precisa de NF no mês do ciclo atual, **pago ou não** — diferente da aba Fila, "
+               "que some com quem já quitou. Cliente que paga na hora continua aqui até você marcar a NF.")
+
+    quitados_pendentes = int((nf["Quitado"] & (nf["NFStatus"] == "PENDENTE")).sum())
+    cols = st.columns(4)
+    cols[0].metric("Precisam de NF este mês", len(nf))
+    cols[1].metric("NF pendente", int((nf["NFStatus"] == "PENDENTE").sum()))
+    cols[2].metric("NF emitida", int((nf["NFStatus"] == "EMITIDA").sum()))
+    cols[3].metric("Já pagaram e falta NF", quitados_pendentes, help="O caso que motivou esta aba: "
+                   "cliente quitou o mês mas a NF dele ainda não foi marcada como emitida.")
+
+    so_pendentes = st.toggle("Só pendentes", value=True, key="nf_so_pendentes")
+    visivel = nf[nf["NFStatus"] == "PENDENTE"] if so_pendentes else nf
+    visivel = visivel.reset_index(drop=True)
+    if visivel.empty:
+        st.success("Nenhuma NF pendente. 🎉")
+        return
+
+    evento = st.dataframe(montar_tabela_nf(visivel), hide_index=True, use_container_width=True,
+                          on_select="rerun", selection_mode="multi-row", key=f"nf_{so_pendentes}")
+    linhas = evento.selection.rows
+    if not linhas:
+        st.caption("Selecione uma ou mais linhas para marcar a NF.")
+        return
+
+    sel = visivel.iloc[linhas]
+    codigos = sel["CodigoCliente"].astype(int).tolist()
+    st.subheader(f"{len(codigos)} selecionado(s)")
+    b1, b2 = st.columns(2)
+    if b1.button("Marcar NF emitida", type="primary", use_container_width=True, key="nf_marcar"):
+        for cod in codigos:
+            repo.definir_nf_emitida(c, cod, ciclo)
+        avisar(f"NF marcada como emitida em {len(codigos)} cliente(s).")
+        recarregar()
+    if b2.button("Desmarcar NF emitida", use_container_width=True, key="nf_desmarcar"):
+        for cod in codigos:
+            repo.definir_nf_emitida(c, cod, None)
+        avisar(f"NF desmarcada em {len(codigos)} cliente(s).")
+        recarregar()
+
+
 def aba_historico(c, ciclo):
     todos = sorted(set(_ciclos(c)), reverse=True)
     if not todos:
@@ -612,9 +683,12 @@ def main():
         st.success(aviso)
 
     barra_lateral(c, ciclo)
-    tab_fila, tab_contatos, tab_mensagens, tab_historico = st.tabs(["Fila de cobrança", "Contatos", "Mensagens", "Histórico"])
+    tab_fila, tab_nf, tab_contatos, tab_mensagens, tab_historico = st.tabs(
+        ["Fila de cobrança", "Notas fiscais", "Contatos", "Mensagens", "Histórico"])
     with tab_fila:
         aba_fila(c, ciclo)
+    with tab_nf:
+        aba_notas_fiscais(c, ciclo)
     with tab_contatos:
         aba_contatos(c)
     with tab_mensagens:

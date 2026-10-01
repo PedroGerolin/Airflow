@@ -38,7 +38,7 @@ def test_app_sem_ciclo():
     assert any("Nenhum ciclo iniciado" in w.value for w in at.sidebar.warning)
     assert any("Iniciar cobrança de" in b.label for b in at.sidebar.button)
     assert any("Inicie a cobrança" in i.value for i in at.info), "fila deveria orientar a iniciar o ciclo"
-    assert len(at.tabs) == 4
+    assert len(at.tabs) == 5
 
 
 def test_app_inicia_ciclo_e_mostra_fila():
@@ -64,7 +64,7 @@ def test_app_inicia_ciclo_e_mostra_fila():
 def test_aba_contatos_renderiza():
     at = _app().run()
     assert not at.exception, at.exception
-    assert len(at.tabs) == 4
+    assert len(at.tabs) == 5
 
 
 def test_aba_mensagens_previa_e_marcador_desconhecido():
@@ -81,6 +81,22 @@ def test_aba_mensagens_previa_e_marcador_desconhecido():
     texto.input("Oi {nome_contato}, chave {pix} e {total}").run()   # nao salva: so digita
     assert not at.exception, at.exception
     assert any("pix" in w.value for w in at.warning), "deveria avisar do marcador {pix}, que nao existe mais"
+
+
+def test_aba_notas_fiscais_lista_quem_precisa():
+    """So leitura, com o ciclo real: a aba Notas fiscais mostra os cartoes, inclusive quem ja pagou e falta NF."""
+    c = repo.get_client()
+    if not repo.ciclos_iniciados(c):
+        print("  (pulado: nenhum ciclo iniciado)")
+        return
+    if repo.notas_fiscais(c).empty:
+        print("  (pulado: nenhum cliente com NF configurada neste ciclo)")
+        return
+    at = _app().run()
+    assert not at.exception, at.exception
+    rotulos = [m.label for m in at.metric]
+    assert "Precisam de NF este mês" in rotulos
+    assert "Já pagaram e falta NF" in rotulos
 
 
 def test_aba_historico_ciclo_em_andamento():

@@ -308,6 +308,32 @@ def test_mensagens_reais_para_a_fila():
         assert repo.marcadores_desconhecidos(m.Texto) == [], f"modelo {m.Nome!r} tem marcador desconhecido"
 
 
+def test_notas_fiscais_reais():
+    """So leitura, com o ciclo real: quem precisa de NF este mes, pago ou nao — diferente de fila(), que so
+    mostra quem ainda deve. Confere invariantes, sem assumir nenhum cliente especifico."""
+    c = _cliente()
+    if not repo.ciclos_iniciados(c):
+        print("  (pulado: nenhum ciclo iniciado)")
+        return
+    nf = repo.notas_fiscais(c)
+    if nf.empty:
+        print("  (pulado: nenhum cliente com NF configurada neste ciclo)")
+        return
+    assert nf["CodigoCliente"].is_unique
+    assert set(nf["NotaFiscal"]) <= {"COM_CPF", "SEM_CPF"}
+    assert set(nf["NFStatus"]) <= {"PENDENTE", "EMITIDA"}
+    assert ((nf["QtdEmAberto"] == 0) == nf["Quitado"]).all(), "Quitado tem que bater com QtdEmAberto == 0"
+    valor_total = nf["ValorTotal"].astype(float)
+    valor_aberto = nf["ValorEmAberto"].astype(float)
+    assert (valor_aberto <= valor_total + 0.005).all()
+    assert (nf["QtdSessoes"] > 0).all(), "so entra quem teve sessao no mes do ciclo"
+    assert (valor_aberto[nf["Quitado"]] == 0).all()
+    # a view nunca inventa cliente: todo CodigoCliente que aparece aqui tem NotaFiscal configurada em contatos
+    # (o inverso nao vale — um cliente com NF configurada mas sem sessao no mes do ciclo fica de fora).
+    todos_com_nf = repo._q(c, f"SELECT CodigoCliente FROM {repo.T_CONTATOS} WHERE NotaFiscal IS NOT NULL").to_dataframe()
+    assert set(todos_com_nf["CodigoCliente"]) >= set(nf["CodigoCliente"])
+
+
 def test_iniciar_novo_ciclo_fotografa_antes_de_iniciar():
     """Ordem: fotografa o ciclo atual e SO ENTAO inicia o novo; se a foto falhar, o novo NAO inicia.
     Usa funcoes substitutas: nunca fotografa o ciclo real."""
