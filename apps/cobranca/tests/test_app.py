@@ -99,6 +99,36 @@ def test_aba_notas_fiscais_lista_quem_precisa():
     assert "Já pagaram e falta NF" in rotulos
 
 
+def test_aba_notas_fiscais_filtro_situacao():
+    """So leitura: os filtros 'Só pendentes' e 'Situação' (pago / ainda deve) restringem a tabela de verdade."""
+    c = repo.get_client()
+    if not repo.ciclos_iniciados(c):
+        print("  (pulado: nenhum ciclo iniciado)")
+        return
+    nf = repo.notas_fiscais(c)
+    if nf.empty or not nf["Quitado"].any() or not (~nf["Quitado"]).any():
+        print("  (pulado: precisa de pelo menos 1 cliente pago e 1 devendo com NF configurada)")
+        return
+
+    def tabela_nf(at):
+        dfs = [d.value for d in at.dataframe if "Situação" in d.value.columns]
+        assert len(dfs) == 1, "deveria ter exatamente uma tabela com a coluna Situação (a de Notas fiscais)"
+        return dfs[0]
+
+    at = _app().run()
+    assert not at.exception, at.exception
+    at.toggle(key="nf_so_pendentes").set_value(False).run()
+    assert not at.exception, at.exception
+
+    at.radio(key="nf_situacao").set_value("Só quem já pagou").run()
+    assert not at.exception, at.exception
+    assert (tabela_nf(at)["Situação"] == "Pago").all()
+
+    at.radio(key="nf_situacao").set_value("Só quem ainda deve").run()
+    assert not at.exception, at.exception
+    assert (tabela_nf(at)["Situação"] == "Ainda deve").all()
+
+
 def test_aba_historico_ciclo_em_andamento():
     """So leitura: com um ciclo real ainda nao encerrado, a aba explica que a foto sai ao iniciar o proximo."""
     c = repo.get_client()

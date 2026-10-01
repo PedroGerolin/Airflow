@@ -583,15 +583,23 @@ def aba_notas_fiscais(c, ciclo):
     cols[3].metric("Já pagaram e falta NF", quitados_pendentes, help="O caso que motivou esta aba: "
                    "cliente quitou o mês mas a NF dele ainda não foi marcada como emitida.")
 
-    so_pendentes = st.toggle("Só pendentes", value=True, key="nf_so_pendentes")
+    f1, f2 = st.columns(2)
+    so_pendentes = f1.toggle("Só pendentes", value=True, key="nf_so_pendentes")
+    situacao = f2.radio("Situação", ["Todos", "Só quem já pagou", "Só quem ainda deve"],
+                        horizontal=True, key="nf_situacao")
+
     visivel = nf[nf["NFStatus"] == "PENDENTE"] if so_pendentes else nf
+    if situacao == "Só quem já pagou":
+        visivel = visivel[visivel["Quitado"]]
+    elif situacao == "Só quem ainda deve":
+        visivel = visivel[~visivel["Quitado"]]
     visivel = visivel.reset_index(drop=True)
     if visivel.empty:
-        st.success("Nenhuma NF pendente. 🎉")
+        st.success("Nenhuma NF pendente com esses filtros. 🎉" if so_pendentes else "Nenhum cliente com esses filtros.")
         return
 
     evento = st.dataframe(montar_tabela_nf(visivel), hide_index=True, use_container_width=True,
-                          on_select="rerun", selection_mode="multi-row", key=f"nf_{so_pendentes}")
+                          on_select="rerun", selection_mode="multi-row", key=f"nf_{so_pendentes}_{situacao}")
     linhas = evento.selection.rows
     if not linhas:
         st.caption("Selecione uma ou mais linhas para marcar a NF.")

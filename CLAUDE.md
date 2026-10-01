@@ -191,7 +191,8 @@ já tinham quitado Setembro e ficaram invisíveis. Corrigido com uma view **inde
 sessão no **mês-calendário do ciclo** (qualquer `Status` — pago, aberto, parcial), não só quem ainda deve. Ao
 contrário de `cobranca_pendencias`/`cobranca_sessoes`, o escopo aqui **não é cumulativo** (não junta meses
 anteriores em aberto): NF é sobre serviço prestado naquele mês, não sobre dívida acumulada. `repo.notas_fiscais()`
-e os mesmos `definir_nf_emitida`/ciclo atual de sempre.
+e os mesmos `definir_nf_emitida`/ciclo atual de sempre. A aba tem filtro de **Situação** (Todos/Só pago/Só
+ainda deve) além do "Só pendentes".
 **Backup das tabelas do app**: tarefa `backup_tabelas_do_app` da DAG (ramo paralelo) exporta `FisioVet_App` em Parquet para
 `gs://gerolin_etl/_backup/FisioVet_App/AAAA-MM-DD/` a cada execução (retenção 90 dias por regra de ciclo de vida; restauração testada —
 ver `gcp_setup/README.md`, seção 5). Essas tabelas são o trabalho do usuário e não são refeitas pelo pipeline.
