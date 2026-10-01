@@ -184,6 +184,15 @@ texto (o app mostra o texto para copiar). Testes de gravação usam cliente `-1`
 **Nota fiscal** (`contatos.NotaFiscal` = `COM_CPF`/`SEM_CPF`/vazio, permanente; `contatos.NFEmitidaNoCiclo` = mês do ciclo em que a NF foi
 emitida, **expira sozinha** no ciclo seguinte, como `NaoCobrarNoCiclo`). A view expõe `NotaFiscal`, `NFStatus` (NULL|PENDENTE|EMITIDA) e
 `TemCPF` (só sim/não — **o CPF não sai na view**, o Metabase lê esse dataset). Marcar "emitida" em quem não tem NF configurada é ignorado.
+**Conciliação de pagamentos** (`conciliacao_pagamentos`, aba "Conciliação", desde 05/10/2026): substitui a
+planilha onde o usuário batia o extrato bancário e os comprovantes de cartão repassados na clínica contra o
+Simples Vet. **Sem vínculo a venda específica** — um pagamento pode cobrir várias sessões/animais; o único
+controle é `BaixaConfirmadaEm` (NULL = pendente). A NF **não** é duplicada aqui: reaproveita
+`contatos.NotaFiscal`, e esta tela só oferece configurar a NF **uma vez**, ao identificar um cliente que ainda
+não tem linha em `contatos` (fecha a lacuna de quem nunca deve nada e por isso nunca era criado — só quem tinha
+débito no seed original ganhava `contatos`). `repo.clientes_com_animais()` alimenta a busca manual do cliente
+(nome do extrato quase nunca bate com o cadastro — às vezes é outra pessoa pagando; buscar pelo nome do animal
+ajuda). Entrada 100% manual por decisão do usuário (sem importar CSV do banco por enquanto).
 **Bug achado no primeiro uso real (01/10/2026)**: quem paga a sessão na hora some de `cobranca_pendencias`
 (não deve mais nada) e por isso sumia da tela antes de a NF ser marcada — 6 dos 16 clientes com NF configurada
 já tinham quitado Setembro e ficaram invisíveis. Corrigido com uma view **independente da dívida**:

@@ -38,7 +38,7 @@ def test_app_sem_ciclo():
     assert any("Nenhum ciclo iniciado" in w.value for w in at.sidebar.warning)
     assert any("Iniciar cobrança de" in b.label for b in at.sidebar.button)
     assert any("Inicie a cobrança" in i.value for i in at.info), "fila deveria orientar a iniciar o ciclo"
-    assert len(at.tabs) == 5
+    assert len(at.tabs) == 6
 
 
 def test_app_inicia_ciclo_e_mostra_fila():
@@ -64,7 +64,7 @@ def test_app_inicia_ciclo_e_mostra_fila():
 def test_aba_contatos_renderiza():
     at = _app().run()
     assert not at.exception, at.exception
-    assert len(at.tabs) == 5
+    assert len(at.tabs) == 6
 
 
 def test_aba_mensagens_previa_e_marcador_desconhecido():
@@ -127,6 +127,18 @@ def test_aba_notas_fiscais_filtro_situacao():
     at.radio(key="nf_situacao").set_value("Só quem ainda deve").run()
     assert not at.exception, at.exception
     assert (tabela_nf(at)["Situação"] == "Ainda deve").all()
+
+
+def test_aba_conciliacao_valida_campos_sem_tocar_cliente_real():
+    """So valida o formulario (sem escolher nenhum cliente real da lista, pra nunca criar contato sem querer)."""
+    at = _app().run()
+    assert not at.exception, at.exception
+    at.number_input(key="cc_valor").set_value(50.0).run()
+    at.text_input(key="cc_nome_extrato").input("Fulano de Tal").run()
+    botao = next(b for b in at.button if b.label == "Registrar pagamento")
+    botao.click().run()
+    assert not at.exception, at.exception
+    assert any("cliente" in e.value.lower() for e in at.error), "sem escolher cliente, tem que dar erro"
 
 
 def test_aba_historico_ciclo_em_andamento():

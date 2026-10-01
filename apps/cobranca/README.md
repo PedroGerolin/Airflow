@@ -24,9 +24,10 @@ precisam de um ciclo real só rodam se ainda **não** houver ciclo iniciado.
 ## Estrutura
 - `repo.py`: toda a conversa com o BigQuery (queries parametrizadas; só DML, nunca streaming insert).
 - `app.py`: só a tela. Abas **Fila de cobrança** (ações em massa, envio), **Notas fiscais** (quem precisa de NF no
-  mês do ciclo — pago ou não, diferente da Fila que some com quem já quitou), **Contatos** (edição em tabela),
-  **Mensagens** (modelos + prévia) e **Histórico** (foto de cada ciclo encerrado + envios). Ao iniciar o ciclo
-  seguinte o app grava a foto do anterior em `ciclos_historico`.
+  mês do ciclo — pago ou não, diferente da Fila que some com quem já quitou), **Conciliação** (dinheiro recebido
+  no extrato/cartão × Simples Vet, sem vínculo a venda específica — só "já dei baixa?"), **Contatos** (edição em
+  tabela), **Mensagens** (modelos + prévia) e **Histórico** (foto de cada ciclo encerrado + envios). Ao iniciar o
+  ciclo seguinte o app grava a foto do anterior em `ciclos_historico`.
 - Versão do Streamlit **fixada** em `requirements.txt` (a API de tabelas com seleção muda entre versões).
 
 ## Fluxo de envio (WhatsApp Web por link, custo zero)

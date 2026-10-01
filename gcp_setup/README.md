@@ -129,3 +129,24 @@ existem em outro lugar (o BigQuery só guarda 7 dias de histórico). Por isso a 
   # conferir a tabela _restaurada; depois: INSERT INTO ...contatos SELECT * FROM ...contatos_restaurada (na tabela recriada pelos scripts sql/)
   ```
   A tabela carregada do Parquet **não traz** as descrições/`NOT NULL` do DDL: para restaurar de verdade, recrie a tabela pelos scripts `sql/01…07` e insira a partir da `_restaurada`.
+
+## 6. Conciliação de pagamentos (`conciliacao_pagamentos`)
+
+Substitui a planilha onde o usuário conciliava dinheiro recebido (extrato bancário ou repasse de
+comprovante de cartão na clínica) contra o Simples Vet. **Sem vínculo a uma venda específica**
+(decisão do usuário, 05/10/2026): um pagamento pode cobrir várias sessões/animais, então o único
+controle é "já dei baixa no Simples Vet?". A nota fiscal **não** é rastreada aqui — reaproveita
+`contatos.NotaFiscal` (aba Notas fiscais); esta tela só oferece configurar a NF na hora em que
+cadastra um cliente novo, pra fechar a lacuna de quem nunca deve nada e por isso nunca ganhava
+`contatos` (só quem tinha débito ganhava, no seed original).
+
+```bash
+SQL=$'\n'"$(cat gcp_setup/sql/08_conciliacao_pagamentos.sql)"
+bq query --project_id=gerolingcp --location=US --nouse_legacy_sql "$SQL"
+```
+
+`FormaPagamento` usa a mesma lista cadastrada no Simples Vet (conferida contra a tela de cadastro
+e os valores reais de `sales.FormaPagamento`, ignorando combinações tipo "Dinheiro, PIX" — isso é
+uma venda paga por 2 formas, aqui cada pagamento é lançado separado): Cheque, Dinheiro, PIX, Uso de
+crédito, e as 8 variações Pagseguro (Cabal/Elo/Hipercard/Master Card/Visa × Crédito/Débito, exceto
+Hipercard Débito, que não existe cadastrada). Lista em `repo.FORMAS_PAGAMENTO`.

@@ -24,6 +24,7 @@ T_CONTATOS = f"`{PROJECT}.FisioVet_App.contatos`"
 T_MENSAGENS = f"`{PROJECT}.FisioVet_App.mensagens`"
 T_ENVIOS = f"`{PROJECT}.FisioVet_App.envios`"
 T_HISTORICO = f"`{PROJECT}.FisioVet_App.ciclos_historico`"
+T_CONCILIACAO = f"`{PROJECT}.FisioVet_App.conciliacao_pagamentos`"
 T_CICLOS = f"`{PROJECT}.FisioVet_App.ciclos`"
 V_PENDENCIAS = f"`{PROJECT}.FisioVet_Analytics.cobranca_pendencias`"
 V_SESSOES = f"`{PROJECT}.FisioVet_Analytics.cobranca_sessoes`"
@@ -36,6 +37,17 @@ SITUACOES = ("ATIVO", "INCOBRAVEL")
 ESTADOS = ("A_COBRAR", "COBRADO", "NAO_COBRAR_NO_CICLO", "INCOBRAVEL")
 NF_ROTULOS = {"COM_CPF": "Fazer NF com CPF", "SEM_CPF": "Fazer NF sem CPF"}
 NF_SEM = "— sem NF —"  # opcao da lista para desfazer; no banco vira NULL (em branco)
+# Mesma lista de formas de pagamento cadastrada no Simples Vet (conferida em 05/10/2026: tela de cadastro +
+# valores reais em sales.FormaPagamento, ignorando combinacoes tipo "Dinheiro, PIX" — isso e uma venda paga
+# por 2 formas, a conciliacao registra 1 pagamento de cada vez).
+FORMAS_PAGAMENTO = (
+    "Cheque", "Dinheiro", "PIX", "Uso de crédito",
+    "Pagseguro Cabal Crédito", "Pagseguro Cabal Débito",
+    "Pagseguro Elo Crédito", "Pagseguro Elo Débito",
+    "Pagseguro Hipercard Crédito",
+    "Pagseguro Master Card Crédito", "Pagseguro Master Card Débito",
+    "Pagseguro Visa Crédito", "Pagseguro Visa Débito",
+)
 MESES = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
          "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
 
@@ -330,6 +342,68 @@ def fila(client) -> pd.DataFrame:
         ORDER BY CASE EstadoFila WHEN 'A_COBRAR' THEN 1 WHEN 'COBRADO' THEN 2
                                  WHEN 'NAO_COBRAR_NO_CICLO' THEN 3 ELSE 4 END,
                  TotalEmAberto DESC, NomeCliente""").to_dataframe()
+
+
+def clientes_com_animais(client) -> pd.DataFrame:
+    """Todo cliente do cadastro + animais, para a busca manual do cliente na conciliacao (nome do extrato
+    quase nunca bate com o cadastro; buscar tambem pelo nome do animal ajuda a achar o certo)."""
+    return _q(client, f"""
+        WITH cli AS (
+            SELECT CAST(Codigo AS INT64) AS CodigoCliente, Nome
+            FROM {T_CLIENTS}
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY Codigo ORDER BY Nome) = 1
+        )
+        SELECT c.CodigoCliente, c.Nome,
+               STRING_AGG(DISTINCT a.Nome, ', ' ORDER BY a.Nome) AS Animais
+        FROM cli c
+        LEFT JOIN {T_ANIMALS} a ON CAST(a.Cliente_Codigo AS INT64) = c.CodigoCliente
+        GROUP BY c.CodigoCliente, c.Nome
+        ORDER BY c.Nome""").to_dataframe()
+
+
+def registrar_pagamento(client, data: date, valor, nome_extrato: str, forma_pagamento: str,
+                        codigo_cliente: int, observacao: str | None = None) -> str:
+    """Registra 1 pagamento recebido (extrato ou cartao). Sem vinculo a venda especifica (decisao do
+    usuario): so controla depois se a baixa no Simples Vet foi confirmada. Devolve o PagamentoId."""
+    nome_extrato = (nome_extrato or "").strip()
+    if not nome_extrato:
+        raise ValueError("Informe o nome como aparece no extrato ou no comprovante.")
+    if forma_pagamento not in FORMAS_PAGAMENTO:
+        raise ValueError(f"Forma de pagamento inválida: {forma_pagamento}")
+    if not (float(valor) > 0):
+        raise ValueError("O valor precisa ser maior que zero.")
+    if codigo_cliente is None:
+        raise ValueError("Escolha o cliente deste pagamento.")
+    pagamento_id = uuid.uuid4().hex
+    _q(client, f"""
+        INSERT INTO {T_CONCILIACAO}
+            (PagamentoId, Data, Valor, NomeNoExtrato, FormaPagamento, CodigoCliente, Observacao, CriadoEm)
+        VALUES (@id, @data, @valor, @nome, @forma, @codigo, @obs, CURRENT_TIMESTAMP())""",
+       id=("STRING", pagamento_id), data=("DATE", data),
+       valor=("NUMERIC", Decimal(str(round(float(valor), 2)))), nome=("STRING", nome_extrato),
+       forma=("STRING", forma_pagamento), codigo=("INT64", int(codigo_cliente)),
+       obs=("STRING", (observacao or "").strip() or None))
+    return pagamento_id
+
+
+def pagamentos_conciliacao(client, so_pendentes: bool = True) -> pd.DataFrame:
+    filtro = "WHERE BaixaConfirmadaEm IS NULL" if so_pendentes else ""
+    return _q(client, f"""
+        SELECT P.*, COALESCE(cl.Nome, '(sem cliente)') AS NomeCliente
+        FROM {T_CONCILIACAO} P
+        LEFT JOIN (SELECT CAST(Codigo AS INT64) AS Codigo, ANY_VALUE(Nome) AS Nome FROM {T_CLIENTS} GROUP BY 1) cl
+               ON cl.Codigo = P.CodigoCliente
+        {filtro}
+        ORDER BY BaixaConfirmadaEm IS NOT NULL, Data DESC, CriadoEm DESC""").to_dataframe()
+
+
+def confirmar_baixa_pagamento(client, pagamento_id: str, confirmar: bool) -> int:
+    """Marca (ou desmarca) que a baixa no Simples Vet foi confirmada para este pagamento. Devolve 1 se achou
+    o pagamento, 0 se o PagamentoId nao existe (nada para confirmar)."""
+    return _dml(client, f"""
+        UPDATE {T_CONCILIACAO}
+        SET BaixaConfirmadaEm = IF(@confirmar, CURRENT_TIMESTAMP(), NULL), AtualizadoEm = CURRENT_TIMESTAMP()
+        WHERE PagamentoId = @id""", confirmar=("BOOL", bool(confirmar)), id=("STRING", pagamento_id))
 
 
 def notas_fiscais(client) -> pd.DataFrame:

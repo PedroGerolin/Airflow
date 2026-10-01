@@ -68,6 +68,16 @@ def _notas_fiscais(_c):
     return repo.notas_fiscais(_c)
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _clientes_busca(_c):
+    return repo.clientes_com_animais(_c)
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _pagamentos(_c, so_pendentes):
+    return repo.pagamentos_conciliacao(_c, so_pendentes)
+
+
 def avisar(texto: str):
     """Guarda uma mensagem para aparecer depois do proximo rerun (st.rerun apaga o que foi mostrado antes)."""
     st.session_state["aviso"] = texto
@@ -621,6 +631,87 @@ def aba_notas_fiscais(c, ciclo):
         recarregar()
 
 
+# ---------------------------------------------------------------- aba: conciliação
+
+def rotulo_cliente(linha) -> str:
+    animais = f" — {linha['Animais']}" if isinstance(linha["Animais"], str) and linha["Animais"] else ""
+    return f"{linha['Nome']} ({int(linha['CodigoCliente'])}){animais}"
+
+
+def aba_conciliacao(c):
+    st.caption("Substitui a planilha de conciliação: dinheiro que caiu no extrato ou foi repassado por cartão "
+               "na clínica, contra o que está no Simples Vet. **Sem vínculo a uma venda específica** — só o "
+               "controle de \"já dei baixa\" (a NF continua na aba Notas fiscais; aqui ela só é oferecida uma "
+               "vez, ao cadastrar um cliente novo).")
+
+    with st.expander("➕ Registrar pagamento", expanded=True):
+        col1, col2, col3 = st.columns(3)
+        data_pag = col1.date_input("Data", value=repo.hoje(), key="cc_data")
+        valor_pag = col2.number_input("Valor (R$)", min_value=0.0, step=1.0, format="%.2f", key="cc_valor")
+        forma_pag = col3.selectbox("Forma de pagamento", repo.FORMAS_PAGAMENTO, key="cc_forma")
+        nome_extrato = st.text_input("Nome como aparece no extrato/comprovante", key="cc_nome_extrato")
+
+        clientes = _clientes_busca(c)
+        opcoes = [None] + clientes["CodigoCliente"].tolist()
+        rotulos = {None: "— selecione —"} | {
+            int(r["CodigoCliente"]): rotulo_cliente(r) for _, r in clientes.iterrows()}
+        codigo = st.selectbox("Cliente", opcoes, format_func=lambda cod: rotulos[cod], key="cc_cliente",
+                              help="Busque pelo nome do cliente OU do animal — o nome no extrato quase nunca "
+                                   "é igual ao do cadastro.")
+        observacao = st.text_input("Observação (opcional)", key="cc_observacao")
+
+        nf_escolhida = None
+        cliente_novo = codigo is not None and codigo not in set(_contatos(c)["CodigoCliente"])
+        if cliente_novo:
+            opcoes_nf = [repo.NF_SEM] + list(repo.NF_ROTULOS.values())
+            nf_escolhida = st.selectbox(
+                "Esse cliente ainda não tem contato cadastrado. Precisa de nota fiscal?", opcoes_nf,
+                key="cc_nf_novo", help="Fica salvo para sempre no cadastro do cliente (aba Contatos); "
+                                       "você pode mudar isso depois lá.")
+
+        if st.button("Registrar pagamento", type="primary"):
+            try:
+                repo.registrar_pagamento(c, data_pag, valor_pag, nome_extrato, forma_pag, codigo, observacao)
+            except ValueError as erro:
+                st.error(str(erro))
+            else:
+                if cliente_novo:
+                    repo.definir_nota_fiscal(c, codigo, repo.nf_do_rotulo(nf_escolhida))
+                avisar("Pagamento registrado.")
+                recarregar()
+
+    so_pendentes = st.toggle("Só baixa pendente", value=True, key="cc_so_pendentes")
+    pagtos = _pagamentos(c, so_pendentes)
+    if pagtos.empty:
+        st.success("Nada pendente de baixa. 🎉" if so_pendentes else "Nenhum pagamento registrado ainda.")
+        return
+
+    tabela = pd.DataFrame({
+        "Data": pagtos["Data"], "Valor": pagtos["Valor"].map(repo.brl), "Nome no extrato": pagtos["NomeNoExtrato"],
+        "Forma": pagtos["FormaPagamento"], "Cliente": pagtos["NomeCliente"], "Observação": pagtos["Observacao"].fillna(""),
+        "Baixa": pagtos["BaixaConfirmadaEm"].map(lambda v: "Confirmada" if pd.notna(v) else "Pendente"),
+    })
+    evento = st.dataframe(tabela, hide_index=True, use_container_width=True,
+                          on_select="rerun", selection_mode="multi-row", key=f"cc_tabela_{so_pendentes}")
+    linhas = evento.selection.rows
+    if not linhas:
+        st.caption("Selecione uma ou mais linhas para marcar a baixa.")
+        return
+
+    ids = pagtos.iloc[linhas]["PagamentoId"].tolist()
+    b1, b2 = st.columns(2)
+    if b1.button(f"Marcar baixa confirmada ({len(ids)})", type="primary", use_container_width=True):
+        for pid in ids:
+            repo.confirmar_baixa_pagamento(c, pid, True)
+        avisar(f"Baixa confirmada em {len(ids)} pagamento(s).")
+        recarregar()
+    if b2.button(f"Desmarcar ({len(ids)})", use_container_width=True):
+        for pid in ids:
+            repo.confirmar_baixa_pagamento(c, pid, False)
+        avisar(f"Baixa desmarcada em {len(ids)} pagamento(s).")
+        recarregar()
+
+
 def aba_historico(c, ciclo):
     todos = sorted(set(_ciclos(c)), reverse=True)
     if not todos:
@@ -691,12 +782,14 @@ def main():
         st.success(aviso)
 
     barra_lateral(c, ciclo)
-    tab_fila, tab_nf, tab_contatos, tab_mensagens, tab_historico = st.tabs(
-        ["Fila de cobrança", "Notas fiscais", "Contatos", "Mensagens", "Histórico"])
+    tab_fila, tab_nf, tab_conciliacao, tab_contatos, tab_mensagens, tab_historico = st.tabs(
+        ["Fila de cobrança", "Notas fiscais", "Conciliação", "Contatos", "Mensagens", "Histórico"])
     with tab_fila:
         aba_fila(c, ciclo)
     with tab_nf:
         aba_notas_fiscais(c, ciclo)
+    with tab_conciliacao:
+        aba_conciliacao(c)
     with tab_contatos:
         aba_contatos(c)
     with tab_mensagens:

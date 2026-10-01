@@ -152,6 +152,7 @@ def _limpar(c):
     repo._q(c, f"DELETE FROM {repo.T_CONTATOS} WHERE CodigoCliente = @k", k=("INT64", SENTINELA))
     repo._q(c, f"DELETE FROM {repo.T_ENVIOS} WHERE CodigoCliente = @k", k=("INT64", SENTINELA))
     repo._q(c, f"DELETE FROM {repo.T_HISTORICO} WHERE CodigoCliente = @k", k=("INT64", SENTINELA))
+    repo._q(c, f"DELETE FROM {repo.T_CONCILIACAO} WHERE CodigoCliente = @k", k=("INT64", SENTINELA))
 
 
 def test_ciclo_idempotente():
@@ -235,6 +236,56 @@ def test_nota_fiscal():
         assert "NotaFiscal" in repo.contatos_df(c).columns
     finally:
         _limpar(c)
+
+
+def test_registrar_pagamento_e_confirmar_baixa():
+    c = _cliente()
+    try:
+        pid = repo.registrar_pagamento(c, date(2026, 10, 5), 123.45, "  Fulano de Tal  ", "PIX", SENTINELA,
+                                       "  teste  ")
+        assert pid and isinstance(pid, str)
+
+        def linha():
+            df = repo.pagamentos_conciliacao(c, so_pendentes=False)
+            return df[df["PagamentoId"] == pid].iloc[0]
+
+        r = linha()
+        assert r["NomeNoExtrato"] == "Fulano de Tal" and r["Observacao"] == "teste"
+        assert float(r["Valor"]) == 123.45 and r["FormaPagamento"] == "PIX"
+        assert pd.isna(r["BaixaConfirmadaEm"]), "comeca pendente"
+
+        pendentes = repo.pagamentos_conciliacao(c, so_pendentes=True)
+        assert pid in set(pendentes["PagamentoId"])
+
+        assert repo.confirmar_baixa_pagamento(c, pid, True) == 1
+        assert not pd.isna(linha()["BaixaConfirmadaEm"])
+        pendentes = repo.pagamentos_conciliacao(c, so_pendentes=True)
+        assert pid not in set(pendentes["PagamentoId"]), "confirmado sai dos pendentes"
+
+        assert repo.confirmar_baixa_pagamento(c, pid, False) == 1
+        assert pd.isna(linha()["BaixaConfirmadaEm"]), "desconfirmar volta a NULL"
+        assert repo.confirmar_baixa_pagamento(c, "id-que-nao-existe", True) == 0
+
+        for forma, nome, valor, codigo, erro in [
+            ("Boleto", "x", 10, SENTINELA, "forma"), ("PIX", "   ", 10, SENTINELA, "nome"),
+            ("PIX", "x", 0, SENTINELA, "valor"), ("PIX", "x", -5, SENTINELA, "valor"),
+            ("PIX", "x", 10, None, "cliente"),
+        ]:
+            try:
+                repo.registrar_pagamento(c, date(2026, 10, 5), valor, nome, forma, codigo)
+            except ValueError:
+                continue
+            raise AssertionError(f"deveria rejeitar: forma={forma!r} nome={nome!r} valor={valor!r} codigo={codigo!r}")
+    finally:
+        _limpar(c)
+
+
+def test_clientes_com_animais_busca():
+    """So leitura: a lista para a busca manual de cliente na conciliacao tem 1 linha por cliente."""
+    df = repo.clientes_com_animais(_cliente())
+    assert not df.empty
+    assert df["CodigoCliente"].is_unique
+    assert df["Nome"].notna().all()
 
 
 def test_envios_registrar_e_desfazer():
