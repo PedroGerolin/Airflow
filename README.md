@@ -1,16 +1,18 @@
 # FisioVet Data Platform
 
-A production Airflow pipeline that scrapes a veterinary physiotherapy clinic's practice-management system,
-lands the data in Google Cloud Storage, and transforms it with dbt into **two warehouses in parallel**
-(BigQuery and Snowflake) — plus a Streamlit billing app built on top of it. Runs daily, unattended, on a
-personal machine via Windows Task Scheduler.
+A production Airflow pipeline that ingests exports from a veterinary physiotherapy clinic's practice-management
+system, lands the data in Google Cloud Storage, and transforms it with dbt into **two warehouses in parallel**
+(BigQuery and Snowflake) — plus a Streamlit billing app built on top of it. Runs on demand on a personal machine:
+one desktop shortcut brings Docker up, runs the DAG and tears it down.
 
 This is a real system used by a real small business, built and operated solo. It is not a tutorial project.
 
 ## What it does
 
-- **Extract**: Selenium logs into the clinic's SaaS (no headless API available) and exports clients, sales,
-  and animals as CSV.
+- **Extract**: CSV exports of clients, animals and sales from the clinic's SaaS (no API available). Until
+  November 2026 a Selenium bot did the export; the SaaS then added a Cloudflare captcha (with MFA coming), so the
+  bot was removed rather than fought: the exports are now downloaded by hand and a shortcut picks them up from the
+  Downloads folder, checks the sales file covers the whole reprocessing window, and runs the rest.
 - **Load**: raw CSVs land in GCS, partitioned by date; both warehouses read the *same* files through
   external tables — no data is copied from one warehouse to the other.
 - **Transform**: dbt models (one project, two targets) turn raw exports into typed tables and analytics
@@ -19,12 +21,12 @@ This is a real system used by a real small business, built and operated solo. It
   client's balance and paste into WhatsApp" process with a real queue, editable message templates,
   send-via-WhatsApp-Web links, and a per-cycle audit trail.
 - **Orchestrate**: a hardened PowerShell script brings Docker up, triggers the DAG, waits for completion,
-  and tears Docker back down — so the pipeline runs daily without a machine staying on 24/7.
+  and tears Docker back down — so nothing has to stay running between refreshes.
 
 ```mermaid
 flowchart TD
-    subgraph Airflow["Apache Airflow — runs daily, unattended"]
-        A[Simples Vet<br/>clinic's practice-management SaaS] -->|Selenium: login + export| B[CSV<br/>clients, sales, animals]
+    subgraph Airflow["Apache Airflow — on demand, one shortcut"]
+        A[Simples Vet<br/>clinic's practice-management SaaS] -->|manual CSV export| B[CSV<br/>clients, sales, animals]
         B --> C[(GCS<br/>partitioned by date)]
         C --> D[dbt run<br/>--target bigquery]
         C --> E[dbt run<br/>--target snowflake]
@@ -70,11 +72,11 @@ The interesting part of this repo isn't the happy path — it's what broke and h
 | Layer | Tech |
 |---|---|
 | Orchestration | Apache Airflow 2.10 (CeleryExecutor), Docker Compose |
-| Extraction | Python, Selenium |
+| Extraction | Manual CSV export (Selenium until Nov/2026), pandas |
 | Storage | Google Cloud Storage (external tables) |
 | Transform | dbt (multi-warehouse: BigQuery + Snowflake) |
 | App | Streamlit, `google-cloud-bigquery` |
-| Ops | PowerShell (Windows Task Scheduler), pytest-style tests |
+| Ops | PowerShell (desktop shortcut), pytest-style tests |
 
 ## Layout
 
@@ -84,7 +86,7 @@ dags/FisioVet/.dbt/snowflake_setup/   Versioned DDL to rebuild the Snowflake acc
 plugins/               Shared hooks/operators (common/, fisiovet/, weather/)
 apps/cobranca/         Streamlit billing app (its own Compose stack, tests included)
 gcp_setup/             Every IAM/GCP command run against the project, as copy-pasteable scripts
-scripts/               Daily automation (Task Scheduler wrapper, on-demand refresh)
+scripts/               On-demand refresh (pick up the CSV exports, run the pipeline in Docker)
 ```
 
 A second, smaller pipeline (`dags/WeatherAPI/`) ingests a public weather API into BigQuery — kept in the
@@ -92,7 +94,7 @@ same repo as a second example of the same Airflow/dbt pattern against a simpler 
 
 ## Status
 
-Actively developed and in daily use. ~50 commits since mid-2024, most recent work adding the billing app,
+Actively developed and in regular use. ~50 commits since mid-2024, most recent work adding the billing app,
 migrating Snowflake auth to key pairs ahead of its password-login deprecation, and fixing the parity bugs
 above. Not designed to be run by anyone else — it authenticates against one specific business's systems —
 but every file is real, and the commit history is real.

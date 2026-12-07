@@ -4,11 +4,10 @@ from common.file_transformer import FileTransformer
 from common.transfer import TransferFile
 from common.exporter import Exporter
 from common.backup import backup_app_tables
-from fisiovet.fisiovet_downloader import fisioVetDownloader
+from fisiovet.arquivos_manuais import arquivo_manual
 from airflow.operators.empty import EmptyOperator
 from airflow.operators.bash import BashOperator
 from airflow.decorators import task, dag, task_group
-from airflow.operators.python import get_current_context
 from airflow.utils.edgemodifier import Label
 
 
@@ -32,30 +31,16 @@ def fisiovet_dag():
             task_id = 'start_task'
         )  
 
-    @task_group()
-    def fisiovet_downloader():    
-        def iniciarfisioVetDownloader():
-            fisioVet = fisioVetDownloader()
-            fisioVet.iniciar_navegador()
-            fisioVet.realizar_login()
-            return fisioVet
-        
-        @task()
-        def download_clients_file():
-            fisioVetClients = iniciarfisioVetDownloader()
-            fisioVetClients.enter_clients_page()
-            fisioVetClients.export_clients()
-        
-        @task()
-        def download_sales_file():
-            # recarga completa: airflow dags trigger fisiovet --conf '{"sales_start_date": "01/08/2023"}'
-            # (sem conf, vale a janela padrão do downloader: dia 1 do mês passado até hoje)
-            conf = get_current_context()["dag_run"].conf or {}
-            fisioVetSales = iniciarfisioVetDownloader()
-            fisioVetSales.enter_sales_page()
-            fisioVetSales.export_sales(data_inicial=conf.get("sales_start_date"))
-    
-        download_clients_file() >> download_sales_file()
+    # Sem robo desde 27/11/2026 (captcha da Cloudflare no login e MFA a caminho): os CSVs sao exportados a mao no
+    # Simples Vet e o atalho "Atualizar dados agora" os coloca em files/FisioVet/. Esta task so confere o que chegou.
+    @task()
+    def verificar_arquivos():
+        if not arquivo_manual('Vendas.csv'):
+            raise FileNotFoundError("Vendas.csv nao esta em files/FisioVet: exporte as vendas no Simples Vet e use o "
+                                    "atalho 'Atualizar dados agora'.")
+        if not arquivo_manual('clientes.csv'):
+            # so vendas: mantem o clients_animals_full.csv que ja esta no GCS (transformacao e envio pulam o ausente)
+            print("[arquivo manual] sem clientes.csv: cadastro de clientes NAO atualizado nesta execucao")
 
     @task_group()
     def file_transformation():
@@ -162,7 +147,7 @@ def fisiovet_dag():
     file_transfer_group = file_transfer()
 
     start_task >> \
-    Label("Download dos arquivos") >> fisiovet_downloader() >> \
+    Label("Conferir arquivos exportados") >> verificar_arquivos() >> \
     Label("Buscar e Normalizar arquivos") >> file_transformation() >> \
     Label("Envio para GCS") >> file_transfer_group
 

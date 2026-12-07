@@ -2,11 +2,12 @@
 .SYNOPSIS
     Garante que o Docker Desktop esteja rodando, sobe o Airflow via Docker,
     dispara a DAG fisiovet, espera terminar e derruba os containers de novo.
-    Pensado para rodar via Agendador de Tarefas do Windows, sem precisar manter
-    o Docker ligado o dia inteiro.
+    Chamado pelo atalho "Atualizar dados agora" (scripts/atualizar_agora.ps1), depois que os CSVs
+    exportados a mao estao em files/FisioVet/. Desde 27/11/2026 NAO ha mais tarefa agendada: o
+    Simples Vet passou a exigir captcha (e vai exigir MFA), entao nao existe execucao sem o usuario.
+    (Ate essa data se chamava run_daily_pipeline.ps1 e rodava pelo Agendador de Tarefas as 06:00.)
 
-    "docker compose exec -T" (sem alocar TTY) e usado porque essa flag e obrigatoria
-    quando o script roda sem console interativo (via Task Scheduler).
+    "docker compose exec -T" (sem alocar TTY) evita depender de um console interativo.
 
     TODA chamada ao docker passa por Invoke-Docker, que tem LIMITE DE TEMPO. Motivo: em
     21/09/2026 o motor do Docker travou depois do notebook acordar (o processo do Docker
@@ -28,14 +29,14 @@
 
 $ErrorActionPreference = "Continue"
 $RepoDir = "C:\Airflow"
-$LogFile = "$RepoDir\logs\daily_pipeline.log"
+$LogFile = "$RepoDir\logs\pipeline.log"
 $DagId = "fisiovet"
-$RunId = "scheduled_daily__" + (Get-Date -Format "yyyy-MM-ddTHH-mm-ss")
+$RunId = "atualizacao__" + (Get-Date -Format "yyyy-MM-ddTHH-mm-ss")
 $DockerDesktopExe = "C:\Program Files\Docker\Docker\Docker Desktop.exe"
 
-# O Agendador de Tarefas pode nao herdar variaveis de ambiente de usuario criadas depois do
-# logon. Carrega explicitamente do registro (escopo User) as que o docker-compose repassa
-# aos containers (dbt_run_snowflake autentica no Snowflake com chave + essa passphrase).
+# Um terminal aberto antes da variavel ser criada nao a enxerga. Carrega explicitamente do
+# registro (escopo User) as que o docker-compose repassa aos containers (dbt_run_snowflake
+# autentica no Snowflake com chave + essa passphrase).
 foreach ($name in @('SNOWFLAKE_PRIVATE_KEY_PASSPHRASE')) {
     if (-not [Environment]::GetEnvironmentVariable($name, 'Process')) {
         $value = [Environment]::GetEnvironmentVariable($name, 'User')
@@ -47,6 +48,7 @@ function Write-Log {
     param([string]$Message)
     $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') - $Message"
     Add-Content -Path $LogFile -Value $line
+    Write-Host $line   # o atalho roda este script na mesma janela: o usuario acompanha o andamento
 }
 
 # Roda "docker <args>" com limite de tempo. Retorna o texto (stdout + stderr) e deixa o codigo
@@ -77,7 +79,7 @@ function Test-DockerReady {
 }
 
 Set-Location $RepoDir
-Write-Log "===== Iniciando execucao diaria (run_id=$RunId) ====="
+Write-Log "===== Iniciando atualizacao (run_id=$RunId) ====="
 
 try {
     if (-not (Test-DockerReady)) {
@@ -167,5 +169,5 @@ finally {
     Write-Log "Derrubando containers (docker compose down)"
     $down = Invoke-Docker -Arguments @('compose', 'down') -TimeoutSec 180
     Add-Content -Path $LogFile -Value $down
-    Write-Log "===== Execucao diaria finalizada ====="
+    Write-Log "===== Atualizacao finalizada ====="
 }

@@ -11,7 +11,7 @@ $s = $shell.CreateShortcut($lnkPath)
 $s.TargetPath = "powershell.exe"
 $s.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "C:\Airflow\scripts\atualizar_agora.ps1"'
 $s.WorkingDirectory = "C:\Airflow"
-$s.Description = "Traz para a fila de cobranca as baixas e vendas novas (roda a mesma execucao das 06:00)"
+$s.Description = "Leva para a fila de cobranca os CSVs exportados a mao no Simples Vet (Vendas.csv e clientes.csv em Downloads)"
 $s.IconLocation = "$env:SystemRoot\System32\shell32.dll,238"
 $s.Save()
 "Atalho criado em: $lnkPath"

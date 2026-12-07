@@ -1,5 +1,5 @@
 # Metabase - projeto docker-compose separado do Airflow de proposito.
-# O Airflow sobe/desce todo dia (scripts/run_daily_pipeline.ps1); o Metabase precisa
+# O Airflow sobe/desce a cada atualizacao (scripts/run_pipeline.ps1); o Metabase precisa
 # ficar disponivel sempre que voce quiser abrir um dashboard, entao nao pode fazer
 # parte do mesmo ciclo de vida.
 #

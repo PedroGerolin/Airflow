@@ -1,9 +1,9 @@
 FROM apache/airflow:2.10.3-python3.12
 
 USER root
+# sem chromium desde 27/11/2026: o download do Simples Vet virou manual (captcha/MFA), nao ha mais Selenium
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-    chromium \
     vim \
     && apt-get autoremove -yqq --purge \
     && apt-get clean \
