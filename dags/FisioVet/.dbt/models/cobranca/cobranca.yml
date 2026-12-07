@@ -10,29 +10,12 @@ models:
         tests:
           - unique
           - not_null
-      - name: NFStatus
+      - name: NotaFiscal
+        description: "NF padrao do cliente (so pre-preenche a NF de cada pagamento na conciliacao)"
         tests:
           - accepted_values:
-              values: ['PENDENTE', 'EMITIDA']
+              values: ['COM_CPF', 'SEM_CPF']
       - name: EstadoFila
         tests:
           - accepted_values:
               values: ['A_COBRAR', 'COBRADO', 'NAO_COBRAR_NO_CICLO', 'INCOBRAVEL']
-  - name: cobranca_notas_fiscais
-    description: "Quem precisa de nota fiscal no mes-calendario do ciclo atual (NotaFiscal configurada em contatos),
-      pago ou nao — independente de cobranca_pendencias, que so mostra quem ainda deve. So BigQuery."
-    columns:
-      - name: CodigoCliente
-        tests:
-          - unique
-          - not_null
-      - name: NotaFiscal
-        tests:
-          - not_null
-          - accepted_values:
-              values: ['COM_CPF', 'SEM_CPF']
-      - name: NFStatus
-        tests:
-          - not_null
-          - accepted_values:
-              values: ['PENDENTE', 'EMITIDA']

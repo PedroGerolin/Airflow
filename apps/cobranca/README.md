@@ -18,16 +18,35 @@ Pré-requisito: a chave `credential/cobranca-app.json` (gerada em `gcp_setup/REA
 docker compose run --rm cobranca python tests/test_repo.py   # camada de dados (BigQuery real, dados de mentira)
 docker compose run --rm cobranca python tests/test_app.py    # tela sem navegador (AppTest)
 ```
+```bash
+docker compose run --rm cobranca python tests/test_nfse.py   # NFS-e: offline (cert de mentira) + 1 nota na produção restrita
+```
 Os testes de integração criam dados de mentira (cliente `-1`, mês `1999-01`) e apagam no fim; os que
 precisam de um ciclo real só rodam se ainda **não** houver ciclo iniciado.
 
 ## Estrutura
 - `repo.py`: toda a conversa com o BigQuery (queries parametrizadas; só DML, nunca streaming insert).
-- `app.py`: só a tela. Abas **Fila de cobrança** (ações em massa, envio), **Notas fiscais** (quem precisa de NF no
-  mês do ciclo — pago ou não, diferente da Fila que some com quem já quitou), **Conciliação** (dinheiro recebido
-  no extrato/cartão × Simples Vet, sem vínculo a venda específica — só "já dei baixa?"), **Contatos** (edição em
-  tabela), **Mensagens** (modelos + prévia) e **Histórico** (foto de cada ciclo encerrado + envios). Ao iniciar o
-  ciclo seguinte o app grava a foto do anterior em `ciclos_historico`.
+- `app.py`: só a tela. Abas **Fila de cobrança** (ações em massa, envio), **Notas fiscais** (uma linha por
+  pagamento que pediu NF; marcar emitida), **Conciliação** (dinheiro recebido no extrato/cartão × Simples Vet, sem
+  vínculo a venda específica: "já dei baixa?" e a NF deste pagamento), **Contatos** (edição em tabela, NF padrão),
+  **Mensagens** (modelos + prévia) e **Histórico** (foto de cada ciclo encerrado + envios). Ao iniciar o ciclo
+  seguinte o app grava a foto do anterior em `ciclos_historico`.
+- **Abas escolhidas no servidor** (`st.radio` horizontal, chave `aba`), não `st.tabs`: o `st.tabs` montava as 6 abas
+  a cada interação e voltava para a primeira. Só a aba escolhida roda; entrar na Conciliação limpa o formulário.
+  Nos testes, trocar de aba com `at.session_state["aba"] = "..."` (o AppTest 1.40 não opera `st.segmented_control`).
+- **Formulário da Conciliação em `st.form`**: os campos não recarregam a tela a cada mudança. Só o **Cliente** fica
+  fora do formulário, porque escolher o cliente traz a NF padrão dele para o campo "NF deste pagamento".
+  Depois de registrar (e ao entrar na aba) o formulário volta em branco trocando a **versão da chave** dos campos
+  (`cc_versao`): apagar a chave do `st.session_state` não basta, o navegador continua mostrando o valor antigo.
+- **Excluir pagamento** (registro duplicado/engano): selecionar as linhas → "🗑️ Excluir" → "Confirmar exclusão".
+  Apaga a linha de vez (com a NF dela); só volta por time travel do BigQuery (7 dias) ou pelo backup diário.
+- **NF por pagamento** (desde 04/11/2026): `contatos.NotaFiscal` é só a **NF padrão** (pré-preenche); quem decide é
+  `conciliacao_pagamentos.NotaFiscal`/`NFEmitidaEm`. Quem não pagou não gera NF.
+- **Emissão de NFS-e** (`nfse.py`, desde 06/12/2026): na aba Notas fiscais, selecionar → "🧾 Emitir NFS-e" → confirmar.
+  Monta a DPS, valida no XSD oficial (`nfse_xsd/`), assina com o e-CNPJ A1 e envia à API do Emissor Nacional (mTLS).
+  Cada tentativa vai para `nfse_emissoes` antes do envio (número da DPS nunca repete; resposta perdida → "Verificar").
+  **Padrão: ambiente de TESTE** (`NFSE_AMBIENTE=restrita`, sem valor fiscal); nota real só com `NFSE_AMBIENTE=producao`.
+  Pré-requisitos em `credential/` e variáveis: `gcp_setup/README.md`, seção 7.
 - Versão do Streamlit **fixada** em `requirements.txt` (a API de tabelas com seleção muda entre versões).
 
 ## Fluxo de envio (WhatsApp Web por link, custo zero)

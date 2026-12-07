@@ -1,7 +1,7 @@
 """Backup das tabelas ESCRITAS PELO APP de cobranca (dataset FisioVet_App) para o GCS, em Parquet.
 
 Por que: vendas, clientes e faturamento sao refeitos todo dia pelo pipeline, mas contatos, envios, ciclos,
-ciclos_historico e mensagens sao o TRABALHO do usuario e nao existem em nenhum outro lugar. A unica protecao
+ciclos_historico, mensagens e conciliacao_pagamentos sao o TRABALHO do usuario e nao existem em nenhum outro lugar. A unica protecao
 que o BigQuery da sozinho e o historico de 7 dias (time travel).
 
 Onde: gs://gerolin_etl/_backup/FisioVet_App/AAAA-MM-DD/<tabela>/part-*.parquet  (uma pasta por dia; rodar duas
@@ -18,7 +18,9 @@ PROJECT = "gerolingcp"
 DATASET = "FisioVet_App"
 BUCKET = "gerolin_etl"
 PREFIXO = "_backup/FisioVet_App"
-TABELAS = ["contatos", "ciclos", "ciclos_historico", "envios", "mensagens", "configuracoes"]
+# conciliacao_pagamentos entrou em 04/11/2026: existia desde 05/10/2026 e tinha ficado de fora do backup
+TABELAS = ["contatos", "ciclos", "ciclos_historico", "envios", "mensagens", "configuracoes", "conciliacao_pagamentos",
+           "nfse_emissoes"]
 
 
 def backup_app_tables(gcp_conn_id: str = "google_cloud_default", hoje: datetime.date | None = None) -> dict:

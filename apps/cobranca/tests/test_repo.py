@@ -204,29 +204,21 @@ def test_contato_crud():
         _limpar(c)
 
 
-def test_nota_fiscal():
+def test_nota_fiscal_padrao_do_cliente():
+    """contatos.NotaFiscal e so a NF PADRAO (pre-preenche a NF do pagamento); cria o contato se nao existir."""
     c = _cliente()
-    ciclo = date(2026, 8, 1)
 
     def linha():
         return repo._q(c, f"SELECT * FROM {repo.T_CONTATOS} WHERE CodigoCliente = @k", k=("INT64", SENTINELA)).to_dataframe().iloc[0]
 
     try:
         repo.salvar_contato(c, SENTINELA, "Teste", None, None, revisado=False)
-        assert repo.definir_nf_emitida(c, SENTINELA, ciclo) == 0, "cliente sem NF configurada: marcar emitida deve ser ignorado"
-        assert pd.isna(linha()["NFEmitidaNoCiclo"])
         repo.definir_nota_fiscal(c, SENTINELA, "COM_CPF")
         assert linha()["NotaFiscal"] == "COM_CPF"
-        assert repo.definir_nf_emitida(c, SENTINELA, ciclo) == 1
-        assert linha()["NFEmitidaNoCiclo"] == ciclo
-        assert repo.definir_nf_emitida(c, SENTINELA, None) == 1, "desmarcar tem que funcionar"
-        assert pd.isna(linha()["NFEmitidaNoCiclo"])
-        repo.definir_nf_emitida(c, SENTINELA, ciclo)
         repo.definir_nota_fiscal(c, SENTINELA, "SEM_CPF")
-        assert linha()["NFEmitidaNoCiclo"] == ciclo, "trocar COM_CPF por SEM_CPF nao apaga a emissao"
+        assert linha()["NotaFiscal"] == "SEM_CPF"
         repo.definir_nota_fiscal(c, SENTINELA, None)
-        r = linha()
-        assert pd.isna(r["NotaFiscal"]) and pd.isna(r["NFEmitidaNoCiclo"]), "tirar a NF tambem limpa a marca de emitida"
+        assert pd.isna(linha()["NotaFiscal"])
         try:
             repo.definir_nota_fiscal(c, SENTINELA, "XPTO")
         except ValueError:
@@ -252,6 +244,7 @@ def test_registrar_pagamento_e_confirmar_baixa():
         r = linha()
         assert r["NomeNoExtrato"] == "Fulano de Tal" and r["Observacao"] == "teste"
         assert float(r["Valor"]) == 123.45 and r["FormaPagamento"] == "PIX"
+        assert "Animais" in r.index and pd.isna(r["Animais"]), "traz os animais (cliente de mentira nao tem nenhum)"
         assert pd.isna(r["BaixaConfirmadaEm"]), "comeca pendente"
 
         pendentes = repo.pagamentos_conciliacao(c, so_pendentes=True)
@@ -269,23 +262,86 @@ def test_registrar_pagamento_e_confirmar_baixa():
         for forma, nome, valor, codigo, erro in [
             ("Boleto", "x", 10, SENTINELA, "forma"), ("PIX", "   ", 10, SENTINELA, "nome"),
             ("PIX", "x", 0, SENTINELA, "valor"), ("PIX", "x", -5, SENTINELA, "valor"),
-            ("PIX", "x", 10, None, "cliente"),
+            ("PIX", "x", 10, None, "cliente"), ("PIX", "x", None, SENTINELA, "valor vazio"),
         ]:
             try:
                 repo.registrar_pagamento(c, date(2026, 10, 5), valor, nome, forma, codigo)
             except ValueError:
                 continue
             raise AssertionError(f"deveria rejeitar: forma={forma!r} nome={nome!r} valor={valor!r} codigo={codigo!r}")
+        try:
+            repo.registrar_pagamento(c, date(2026, 10, 5), 10, "x", "PIX", SENTINELA, nota_fiscal="XPTO")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("NF invalida deveria ser rejeitada")
+        assert pd.isna(r["NotaFiscal"]), "sem nota_fiscal, o pagamento nao pede NF"
+
+        assert repo.excluir_pagamento(c, pid) == 1
+        assert pid not in set(repo.pagamentos_conciliacao(c, so_pendentes=False)["PagamentoId"]), "excluido some"
+        assert repo.excluir_pagamento(c, pid) == 0, "excluir de novo nao acha nada"
+    finally:
+        _limpar(c)
+
+
+def test_nf_por_pagamento():
+    """NF decidida no pagamento: aparece em notas_fiscais() como pendente, marca/desmarca emitida, e tirar a NF
+    apaga a marca. Pagamento sem NF nunca entra na lista nem aceita 'emitida'."""
+    c = _cliente()
+
+    def nfs():
+        df = repo.notas_fiscais(c)
+        return df.set_index("PagamentoId")
+
+    try:
+        com_nf = repo.registrar_pagamento(c, date(2026, 11, 4), 90, "Fulano", "PIX", SENTINELA, nota_fiscal="COM_CPF")
+        sem_nf = repo.registrar_pagamento(c, date(2026, 11, 4), 50, "Fulano", "Dinheiro", SENTINELA)
+        lista = nfs()
+        assert com_nf in lista.index and sem_nf not in lista.index, "so pagamento com NF entra na aba Notas fiscais"
+        r = lista.loc[com_nf]
+        assert r["NotaFiscal"] == "COM_CPF" and pd.isna(r["NFEmitidaEm"]) and float(r["Valor"]) == 90
+        assert not bool(r["TemCPF"]), "cliente de mentira nao tem CPF no cadastro"
+
+        assert repo.marcar_nf_emitida(c, com_nf, True) == 1
+        emitida = nfs().loc[com_nf, "NFEmitidaEm"]
+        assert pd.notna(emitida)
+        assert repo.marcar_nf_emitida(c, com_nf, True) == 1 and nfs().loc[com_nf, "NFEmitidaEm"] == emitida, \
+            "marcar de novo nao muda a data da emissao"
+        assert repo.marcar_nf_emitida(c, com_nf, False) == 1 and pd.isna(nfs().loc[com_nf, "NFEmitidaEm"])
+        assert repo.marcar_nf_emitida(c, sem_nf, True) == 0, "pagamento sem NF: marcar emitida e ignorado"
+
+        repo.marcar_nf_emitida(c, com_nf, True)
+        assert repo.definir_nf_pagamento(c, com_nf, "SEM_CPF") == 1
+        r = nfs().loc[com_nf]
+        assert r["NotaFiscal"] == "SEM_CPF" and pd.notna(r["NFEmitidaEm"]), "trocar o tipo nao apaga a emissao"
+        assert repo.definir_nf_pagamento(c, com_nf, None) == 1
+        assert com_nf not in nfs().index, "tirar a NF tira o pagamento da lista"
+        linha = repo.pagamentos_conciliacao(c, so_pendentes=False).set_index("PagamentoId").loc[com_nf]
+        assert pd.isna(linha["NotaFiscal"]) and pd.isna(linha["NFEmitidaEm"]), "e apaga a marca de emitida"
+
+        assert repo.definir_nf_pagamento(c, sem_nf, "SEM_CPF") == 1, "da para pedir NF num pagamento ja registrado"
+        assert sem_nf in nfs().index
+        assert repo.definir_nf_pagamento(c, "id-que-nao-existe", "SEM_CPF") == 0
+        try:
+            repo.definir_nf_pagamento(c, sem_nf, "XPTO")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("NF invalida deveria ser rejeitada")
     finally:
         _limpar(c)
 
 
 def test_clientes_com_animais_busca():
-    """So leitura: a lista para a busca manual de cliente na conciliacao tem 1 linha por cliente."""
+    """So leitura: a lista para a busca manual de cliente na conciliacao tem 1 linha por cliente, com a NF
+    padrao (so COM_CPF/SEM_CPF/vazio) e se ja tem contato."""
     df = repo.clientes_com_animais(_cliente())
     assert not df.empty
     assert df["CodigoCliente"].is_unique
     assert df["Nome"].notna().all()
+    assert set(df["NotaFiscal"].dropna()) <= {"COM_CPF", "SEM_CPF"}
+    assert df["TemContato"].notna().all()
+    assert not df[df["NotaFiscal"].notna()]["TemContato"].eq(False).any(), "quem tem NF padrao tem contato"
 
 
 def test_envios_registrar_e_desfazer():
@@ -360,29 +416,20 @@ def test_mensagens_reais_para_a_fila():
 
 
 def test_notas_fiscais_reais():
-    """So leitura, com o ciclo real: quem precisa de NF este mes, pago ou nao — diferente de fila(), que so
-    mostra quem ainda deve. Confere invariantes, sem assumir nenhum cliente especifico."""
+    """So leitura: invariantes da lista de NF (uma linha por pagamento que pediu NF), sem assumir nenhum
+    pagamento especifico. A lista sai inteira de conciliacao_pagamentos: nunca inventa pagamento."""
     c = _cliente()
-    if not repo.ciclos_iniciados(c):
-        print("  (pulado: nenhum ciclo iniciado)")
-        return
     nf = repo.notas_fiscais(c)
     if nf.empty:
-        print("  (pulado: nenhum cliente com NF configurada neste ciclo)")
+        print("  (pulado: nenhum pagamento com NF)")
         return
-    assert nf["CodigoCliente"].is_unique
+    assert nf["PagamentoId"].is_unique
     assert set(nf["NotaFiscal"]) <= {"COM_CPF", "SEM_CPF"}
-    assert set(nf["NFStatus"]) <= {"PENDENTE", "EMITIDA"}
-    assert ((nf["QtdEmAberto"] == 0) == nf["Quitado"]).all(), "Quitado tem que bater com QtdEmAberto == 0"
-    valor_total = nf["ValorTotal"].astype(float)
-    valor_aberto = nf["ValorEmAberto"].astype(float)
-    assert (valor_aberto <= valor_total + 0.005).all()
-    assert (nf["QtdSessoes"] > 0).all(), "so entra quem teve sessao no mes do ciclo"
-    assert (valor_aberto[nf["Quitado"]] == 0).all()
-    # a view nunca inventa cliente: todo CodigoCliente que aparece aqui tem NotaFiscal configurada em contatos
-    # (o inverso nao vale — um cliente com NF configurada mas sem sessao no mes do ciclo fica de fora).
-    todos_com_nf = repo._q(c, f"SELECT CodigoCliente FROM {repo.T_CONTATOS} WHERE NotaFiscal IS NOT NULL").to_dataframe()
-    assert set(todos_com_nf["CodigoCliente"]) >= set(nf["CodigoCliente"])
+    assert (nf["Valor"].astype(float) > 0).all()
+    pend = nf["NFEmitidaEm"].isna().tolist()
+    assert pend == sorted(pend, reverse=True), "pendentes primeiro"
+    com_nf = repo._q(c, f"SELECT COUNT(*) AS n FROM {repo.T_CONCILIACAO} WHERE NotaFiscal IS NOT NULL").to_dataframe()
+    assert int(com_nf["n"].iloc[0]) == len(nf)
 
 
 def test_iniciar_novo_ciclo_fotografa_antes_de_iniciar():
@@ -420,15 +467,15 @@ def test_iniciar_novo_ciclo_fotografa_antes_de_iniciar():
 
 
 def test_fechar_ciclo_foto_do_historico():
-    """Cliente de mentira (-1) e mes 1999-01: envios, NF emitida e 'nao cobrar' viram uma linha de historico
-    que NAO muda depois (mesmo que o estado do contato mude no ciclo seguinte) e nao duplica."""
+    """Cliente de mentira (-1) e mes 1999-01: envios e 'nao cobrar' viram uma linha de historico que NAO muda
+    depois (mesmo que o estado do contato mude no ciclo seguinte) e nao duplica. NF nao entra mais na foto
+    (desde 04/11/2026 e por pagamento), mesmo com NF padrao configurada."""
     c = _cliente()
     mes = MES_TESTE
     try:
         assert repo.iniciar_ciclo(c, mes)
         repo.salvar_contato(c, SENTINELA, "Teste", None, None, revisado=False)
         repo.definir_nota_fiscal(c, SENTINELA, "SEM_CPF")
-        repo.definir_nf_emitida(c, SENTINELA, mes)
         repo.definir_nao_cobrar(c, SENTINELA, mes)
         repo.registrar_envio(c, SENTINELA, mes, "Inicial", "Maria", "5511999999999", 100.0, "t1")
         repo.registrar_envio(c, SENTINELA, mes, "Lembrete", "Maria", "5511999999999", 100.0, "t2")
@@ -439,7 +486,7 @@ def test_fechar_ciclo_foto_do_historico():
         assert int(linha["QtdEnvios"]) == 2 and linha["UltimaMensagem"] == "Lembrete"
         assert float(linha["ValorCobrado"]) == 100.0 and float(linha["EmAbertoNoFechamento"]) == 0.0
         assert linha["SituacaoFinal"] == "QUITADO"          # nao esta na fila (nao deve nada)
-        assert linha["NotaFiscal"] == "SEM_CPF" and bool(linha["NFEmitida"]) is True
+        assert pd.isna(linha["NotaFiscal"]) and pd.isna(linha["NFEmitida"]), "NF nao entra mais na foto"
         assert bool(linha["NaoCobrarNoCiclo"]) is True and bool(linha["Incobravel"]) is False
         assert not pd.isna(linha["PrimeiraCobrancaEm"]) and linha["PrimeiraCobrancaEm"] <= linha["UltimaCobrancaEm"]
         assert repo.fechar_ciclo(c, mes) == 0, "fotografar de novo nao duplica"
@@ -447,12 +494,11 @@ def test_fechar_ciclo_foto_do_historico():
         fechado = list(repo._q(c, f"SELECT FechadoEm FROM {repo.T_CICLOS} WHERE MesReferencia = @m", m=("DATE", mes)))[0]["FechadoEm"]
         assert fechado is not None
 
-        # ciclo seguinte: o usuario refaz NF / pausa; a foto do ciclo anterior continua igual
-        repo.definir_nf_emitida(c, SENTINELA, None)
+        # ciclo seguinte: o usuario desfaz a pausa; a foto do ciclo anterior continua igual
         repo.definir_nao_cobrar(c, SENTINELA, None)
         h2 = repo.historico_df(c, mes)
         l2 = h2[h2["CodigoCliente"] == SENTINELA].iloc[0]
-        assert bool(l2["NFEmitida"]) is True and bool(l2["NaoCobrarNoCiclo"]) is True, "a foto nao muda depois"
+        assert bool(l2["NaoCobrarNoCiclo"]) is True, "a foto nao muda depois"
 
         e = repo.envios_do_ciclo(c, mes)
         assert (e["CodigoCliente"] == SENTINELA).sum() == 2 and e["EnviadoEm"].is_monotonic_increasing

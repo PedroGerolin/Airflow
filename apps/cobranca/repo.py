@@ -26,9 +26,9 @@ T_ENVIOS = f"`{PROJECT}.FisioVet_App.envios`"
 T_HISTORICO = f"`{PROJECT}.FisioVet_App.ciclos_historico`"
 T_CONCILIACAO = f"`{PROJECT}.FisioVet_App.conciliacao_pagamentos`"
 T_CICLOS = f"`{PROJECT}.FisioVet_App.ciclos`"
+T_NFSE = f"`{PROJECT}.FisioVet_App.nfse_emissoes`"
 V_PENDENCIAS = f"`{PROJECT}.FisioVet_Analytics.cobranca_pendencias`"
 V_SESSOES = f"`{PROJECT}.FisioVet_Analytics.cobranca_sessoes`"
-V_NOTAS_FISCAIS = f"`{PROJECT}.FisioVet_Analytics.cobranca_notas_fiscais`"
 T_CLIENTS = f"`{PROJECT}.FisioVet.clients`"
 T_ANIMALS = f"`{PROJECT}.FisioVet.animals`"
 
@@ -48,6 +48,7 @@ FORMAS_PAGAMENTO = (
     "Pagseguro Master Card Crédito", "Pagseguro Master Card Débito",
     "Pagseguro Visa Crédito", "Pagseguro Visa Débito",
 )
+FORMA_PADRAO = "PIX"  # a mais usada: ja vem escolhida na conciliacao
 MESES = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
          "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
 
@@ -267,7 +268,7 @@ def iniciar_ciclo(client, mes: date) -> bool:
 
 
 def fechar_ciclo(client, mes: date) -> int:
-    """Grava a 'foto' do ciclo em ciclos_historico (uma linha por cliente que devia, foi cobrado ou teve NF/pausa
+    """Grava a 'foto' do ciclo em ciclos_historico (uma linha por cliente que devia, foi cobrado ou teve pausa
     neste ciclo) e marca ciclos.FechadoEm. Idempotente: quem ja tem foto nao duplica. Devolve quantas linhas gravou.
     O estado 'em aberto no fechamento' vem da view da fila, que so vale para o ciclo MAIS RECENTE; para um ciclo
     antigo essa parte fica vazia (por isso a foto e tirada ao iniciar o proximo, antes de qualquer mudanca)."""
@@ -279,7 +280,7 @@ def fechar_ciclo(client, mes: date) -> int:
         WITH chaves AS (
             SELECT CodigoCliente FROM {V_PENDENCIAS} WHERE MesCiclo = @mes
             UNION DISTINCT SELECT CodigoCliente FROM {T_ENVIOS} WHERE MesReferencia = @mes
-            UNION DISTINCT SELECT CodigoCliente FROM {T_CONTATOS} WHERE NFEmitidaNoCiclo = @mes OR NaoCobrarNoCiclo = @mes
+            UNION DISTINCT SELECT CodigoCliente FROM {T_CONTATOS} WHERE NaoCobrarNoCiclo = @mes
         ),
         env AS (
             SELECT CodigoCliente, COUNT(*) AS QtdEnvios, MIN(EnviadoEm) AS Primeira, MAX(EnviadoEm) AS Ultima,
@@ -291,7 +292,9 @@ def fechar_ciclo(client, mes: date) -> int:
         SELECT @mes, k.CodigoCliente, COALESCE(p.NomeCliente, cad.Nome),
                COALESCE(e.QtdEnvios, 0), e.Primeira, e.Ultima, e.UltimaMensagem, e.ValorCobrado,
                COALESCE(p.TotalEmAberto, 0), IF(p.CodigoCliente IS NULL, 'QUITADO', 'EM_ABERTO'), p.EstadoFila,
-               c.NotaFiscal, COALESCE(c.NFEmitidaNoCiclo = @mes, FALSE), COALESCE(c.NaoCobrarNoCiclo = @mes, FALSE),
+               -- NF deixou de ser por ciclo em 04/11/2026 (agora e por pagamento, em conciliacao_pagamentos, que nunca
+               -- e sobrescrita): fotos novas gravam NotaFiscal/NFEmitida vazios; as antigas continuam como estavam
+               CAST(NULL AS STRING), CAST(NULL AS BOOL), COALESCE(c.NaoCobrarNoCiclo = @mes, FALSE),
                COALESCE(c.Situacao = 'INCOBRAVEL', FALSE), CURRENT_TIMESTAMP()
         FROM chaves k
         LEFT JOIN env e ON e.CodigoCliente = k.CodigoCliente
@@ -346,7 +349,8 @@ def fila(client) -> pd.DataFrame:
 
 def clientes_com_animais(client) -> pd.DataFrame:
     """Todo cliente do cadastro + animais, para a busca manual do cliente na conciliacao (nome do extrato
-    quase nunca bate com o cadastro; buscar tambem pelo nome do animal ajuda a achar o certo)."""
+    quase nunca bate com o cadastro; buscar tambem pelo nome do animal ajuda a achar o certo).
+    NotaFiscal = NF padrao do cliente (pre-preenche a NF do pagamento); TemContato = ja tem linha em contatos."""
     return _q(client, f"""
         WITH cli AS (
             SELECT CAST(Codigo AS INT64) AS CodigoCliente, Nome
@@ -354,45 +358,57 @@ def clientes_com_animais(client) -> pd.DataFrame:
             QUALIFY ROW_NUMBER() OVER (PARTITION BY Codigo ORDER BY Nome) = 1
         )
         SELECT c.CodigoCliente, c.Nome,
-               STRING_AGG(DISTINCT a.Nome, ', ' ORDER BY a.Nome) AS Animais
+               STRING_AGG(DISTINCT a.Nome, ', ' ORDER BY a.Nome) AS Animais,
+               ANY_VALUE(t.NotaFiscal) AS NotaFiscal,
+               LOGICAL_OR(t.CodigoCliente IS NOT NULL) AS TemContato
         FROM cli c
         LEFT JOIN {T_ANIMALS} a ON CAST(a.Cliente_Codigo AS INT64) = c.CodigoCliente
+        LEFT JOIN {T_CONTATOS} t ON t.CodigoCliente = c.CodigoCliente
         GROUP BY c.CodigoCliente, c.Nome
         ORDER BY c.Nome""").to_dataframe()
 
 
+def _validar_nf(valor) -> None:
+    if valor not in (None, "COM_CPF", "SEM_CPF"):
+        raise ValueError(f"Nota fiscal inválida: {valor}")
+
+
 def registrar_pagamento(client, data: date, valor, nome_extrato: str, forma_pagamento: str,
-                        codigo_cliente: int, observacao: str | None = None) -> str:
+                        codigo_cliente: int, observacao: str | None = None, nota_fiscal: str | None = None) -> str:
     """Registra 1 pagamento recebido (extrato ou cartao). Sem vinculo a venda especifica (decisao do
-    usuario): so controla depois se a baixa no Simples Vet foi confirmada. Devolve o PagamentoId."""
+    usuario): so controla depois se a baixa no Simples Vet foi confirmada e, se nota_fiscal (COM_CPF | SEM_CPF)
+    vier preenchida, se a NF deste pagamento foi emitida. Devolve o PagamentoId."""
     nome_extrato = (nome_extrato or "").strip()
     if not nome_extrato:
         raise ValueError("Informe o nome como aparece no extrato ou no comprovante.")
     if forma_pagamento not in FORMAS_PAGAMENTO:
         raise ValueError(f"Forma de pagamento inválida: {forma_pagamento}")
-    if not (float(valor) > 0):
+    if valor is None or not (float(valor) > 0):
         raise ValueError("O valor precisa ser maior que zero.")
     if codigo_cliente is None:
         raise ValueError("Escolha o cliente deste pagamento.")
+    _validar_nf(nota_fiscal)
     pagamento_id = uuid.uuid4().hex
     _q(client, f"""
         INSERT INTO {T_CONCILIACAO}
-            (PagamentoId, Data, Valor, NomeNoExtrato, FormaPagamento, CodigoCliente, Observacao, CriadoEm)
-        VALUES (@id, @data, @valor, @nome, @forma, @codigo, @obs, CURRENT_TIMESTAMP())""",
+            (PagamentoId, Data, Valor, NomeNoExtrato, FormaPagamento, CodigoCliente, Observacao, NotaFiscal, CriadoEm)
+        VALUES (@id, @data, @valor, @nome, @forma, @codigo, @obs, @nf, CURRENT_TIMESTAMP())""",
        id=("STRING", pagamento_id), data=("DATE", data),
        valor=("NUMERIC", Decimal(str(round(float(valor), 2)))), nome=("STRING", nome_extrato),
        forma=("STRING", forma_pagamento), codigo=("INT64", int(codigo_cliente)),
-       obs=("STRING", (observacao or "").strip() or None))
+       obs=("STRING", (observacao or "").strip() or None), nf=("STRING", nota_fiscal))
     return pagamento_id
 
 
 def pagamentos_conciliacao(client, so_pendentes: bool = True) -> pd.DataFrame:
     filtro = "WHERE BaixaConfirmadaEm IS NULL" if so_pendentes else ""
     return _q(client, f"""
-        SELECT P.*, COALESCE(cl.Nome, '(sem cliente)') AS NomeCliente
+        SELECT P.*, COALESCE(cl.Nome, '(sem cliente)') AS NomeCliente, an.Animais
         FROM {T_CONCILIACAO} P
         LEFT JOIN (SELECT CAST(Codigo AS INT64) AS Codigo, ANY_VALUE(Nome) AS Nome FROM {T_CLIENTS} GROUP BY 1) cl
                ON cl.Codigo = P.CodigoCliente
+        LEFT JOIN (SELECT CAST(Cliente_Codigo AS INT64) AS Codigo, STRING_AGG(DISTINCT Nome, ', ' ORDER BY Nome) AS Animais
+                   FROM {T_ANIMALS} GROUP BY 1) an ON an.Codigo = P.CodigoCliente
         {filtro}
         ORDER BY BaixaConfirmadaEm IS NOT NULL, Data DESC, CriadoEm DESC""").to_dataframe()
 
@@ -406,12 +422,120 @@ def confirmar_baixa_pagamento(client, pagamento_id: str, confirmar: bool) -> int
         WHERE PagamentoId = @id""", confirmar=("BOOL", bool(confirmar)), id=("STRING", pagamento_id))
 
 
-def notas_fiscais(client) -> pd.DataFrame:
-    """Quem precisa de NF no mes do ciclo atual, pago ou nao — ao contrario de fila(), que so mostra quem ainda
-    deve. E assim que um cliente que paga na hora continua visivel para voce emitir a nota dele."""
+def definir_nf_pagamento(client, pagamento_id: str, valor: str | None) -> int:
+    """Troca a NF pedida num pagamento ja registrado (COM_CPF | SEM_CPF | None = nao emitir). Tirar a NF tambem
+    apaga a marca de emitida. Devolve 1 se achou o pagamento, 0 se nao."""
+    _validar_nf(valor)
+    return _dml(client, f"""
+        UPDATE {T_CONCILIACAO}
+        SET NotaFiscal = @v, NFEmitidaEm = IF(@v IS NULL, NULL, NFEmitidaEm), AtualizadoEm = CURRENT_TIMESTAMP()
+        WHERE PagamentoId = @id""", v=("STRING", valor), id=("STRING", pagamento_id))
+
+
+def marcar_nf_emitida(client, pagamento_id: str, emitida: bool) -> int:
+    """Marca (ou desmarca) a NF de um pagamento como emitida. So vale para pagamento com NF pedida: devolve 0
+    (ignorado) se o pagamento nao pede NF ou nao existe."""
+    return _dml(client, f"""
+        UPDATE {T_CONCILIACAO}
+        SET NFEmitidaEm = IF(@e, IFNULL(NFEmitidaEm, CURRENT_TIMESTAMP()), NULL), AtualizadoEm = CURRENT_TIMESTAMP()
+        WHERE PagamentoId = @id AND NotaFiscal IS NOT NULL""", e=("BOOL", bool(emitida)), id=("STRING", pagamento_id))
+
+
+def excluir_pagamento(client, pagamento_id: str) -> int:
+    """Apaga um pagamento registrado por engano (ex.: duplicado). Junto vai a NF dele, que mora na mesma linha.
+    Devolve 1 se apagou, 0 se o PagamentoId nao existe. Recuperar: time travel de 7 dias ou o backup diario."""
+    return _dml(client, f"DELETE FROM {T_CONCILIACAO} WHERE PagamentoId = @id", id=("STRING", pagamento_id))
+
+
+# ---------------------------------------------------------------- NFS-e (emissao pela API, ver nfse.py)
+
+def dados_para_nfse(client, pagamento_id: str) -> dict | None:
+    """O que a nota precisa de um pagamento: valor, tipo de NF, nome e CPF do cadastro. E o UNICO lugar em que o CPF
+    sai do cadastro, e so vai para a nota (nfse.py): nao e mostrado nem gravado fora do XML da nota."""
+    linhas = list(_q(client, f"""
+        SELECT P.Valor, P.NotaFiscal, P.NFEmitidaEm, k.Nome, k.CPF
+        FROM {T_CONCILIACAO} P
+        LEFT JOIN (SELECT CAST(Codigo AS INT64) AS Codigo, Nome, REGEXP_REPLACE(CPF, r'\\D', '') AS CPF
+                   FROM {T_CLIENTS} QUALIFY ROW_NUMBER() OVER (PARTITION BY Codigo ORDER BY Nome) = 1) k
+          ON k.Codigo = P.CodigoCliente
+        WHERE P.PagamentoId = @id""", id=("STRING", pagamento_id)))
+    return dict(linhas[0]) if linhas else None
+
+
+def tentativa_nfse_ativa(client, pagamento_id: str, ambiente: str) -> str | None:
+    """Status da tentativa que impede emitir de novo (EMITIDA/PENDENTE/INCERTA), ou None. REJEITADA nao impede."""
+    linhas = list(_q(client, f"""
+        SELECT Status FROM {T_NFSE}
+        WHERE PagamentoId = @id AND Ambiente = @amb AND Status IN ('EMITIDA', 'PENDENTE', 'INCERTA')
+        ORDER BY CriadoEm DESC LIMIT 1""", id=("STRING", pagamento_id), amb=("STRING", ambiente)))
+    return linhas[0]["Status"] if linhas else None
+
+
+def proximo_numero_dps(client, ambiente: str, serie: int) -> int:
+    """Maior numero ja usado (inclusive tentativas rejeitadas) + 1: numero de DPS nunca se repete."""
+    linhas = list(_q(client, f"SELECT MAX(NumeroDPS) AS n FROM {T_NFSE} WHERE Ambiente = @amb AND Serie = @serie",
+                     amb=("STRING", ambiente), serie=("INT64", int(serie))))
+    return (linhas[0]["n"] or 0) + 1
+
+
+def registrar_tentativa_nfse(client, emissao_id: str, pagamento_id: str, ambiente: str, serie: int, numero: int,
+                             id_dps: str, tipo_nf: str, valor) -> None:
+    """Grava a tentativa como PENDENTE ANTES de enviar: reserva o numero e deixa rastro se o app cair no meio."""
+    _q(client, f"""
+        INSERT INTO {T_NFSE} (EmissaoId, PagamentoId, Ambiente, Serie, NumeroDPS, IdDPS, Status, TipoNF, Valor, CriadoEm)
+        VALUES (@eid, @pid, @amb, @serie, @num, @iddps, 'PENDENTE', @tipo, @valor, CURRENT_TIMESTAMP())""",
+       eid=("STRING", emissao_id), pid=("STRING", pagamento_id), amb=("STRING", ambiente), serie=("INT64", int(serie)),
+       num=("INT64", int(numero)), iddps=("STRING", id_dps), tipo=("STRING", tipo_nf),
+       valor=("NUMERIC", Decimal(str(valor))))
+
+
+def atualizar_tentativa_nfse(client, emissao_id: str, status: str, chave: str | None, numero_nfse: int | None,
+                             xml_nfse: str | None, erros: str | None) -> int:
+    return _dml(client, f"""
+        UPDATE {T_NFSE}
+        SET Status = @st, ChaveAcesso = @chave, NumeroNFSe = @nnfse, XmlNFSe = @xml, Erros = @erros,
+            AtualizadoEm = CURRENT_TIMESTAMP()
+        WHERE EmissaoId = @eid""",
+       st=("STRING", status), chave=("STRING", chave), nnfse=("INT64", numero_nfse), xml=("STRING", xml_nfse),
+       erros=("STRING", erros), eid=("STRING", emissao_id))
+
+
+def tentativas_nfse_abertas(client, ambiente: str) -> list[dict]:
+    return [dict(r) for r in _q(client, f"""
+        SELECT EmissaoId, PagamentoId, IdDPS FROM {T_NFSE}
+        WHERE Ambiente = @amb AND Status IN ('PENDENTE', 'INCERTA') ORDER BY CriadoEm""", amb=("STRING", ambiente))]
+
+
+def emissoes_nfse(client, ambiente: str) -> pd.DataFrame:
+    """Ultima tentativa de cada pagamento no ambiente (para a coluna 'NFS-e' da aba Notas fiscais). Sem o XML."""
     return _q(client, f"""
-        SELECT * FROM {V_NOTAS_FISCAIS}
-        ORDER BY NFStatus DESC, Quitado, NomeCliente""").to_dataframe()
+        SELECT PagamentoId, Status, NumeroNFSe, ChaveAcesso, Erros, CriadoEm FROM {T_NFSE}
+        WHERE Ambiente = @amb
+        QUALIFY ROW_NUMBER() OVER (PARTITION BY PagamentoId ORDER BY CriadoEm DESC) = 1""",
+              amb=("STRING", ambiente)).to_dataframe()
+
+
+def notas_fiscais(client) -> pd.DataFrame:
+    """Uma linha por pagamento que pediu NF (desde 04/11/2026 a NF e por pagamento, decidida na conciliacao:
+    quem nao pagou nao gera NF). TemCPF e so sim/nao — o CPF em si nunca sai do cadastro."""
+    return _q(client, f"""
+        WITH cadastro AS (
+            SELECT CAST(Codigo AS INT64) AS Codigo, Nome, COALESCE(REGEXP_CONTAINS(CPF, r'^\\d{{11}}$'), FALSE) AS TemCPF
+            FROM {T_CLIENTS}
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY Codigo ORDER BY Nome) = 1
+        ),
+        animais AS (
+            SELECT CAST(Cliente_Codigo AS INT64) AS Codigo, STRING_AGG(DISTINCT Nome, ', ' ORDER BY Nome) AS Animais
+            FROM {T_ANIMALS} GROUP BY 1
+        )
+        SELECT P.PagamentoId, P.Data, P.Valor, P.FormaPagamento, P.NomeNoExtrato, P.CodigoCliente, P.Observacao,
+               P.NotaFiscal, P.NFEmitidaEm, COALESCE(k.Nome, '(sem cliente)') AS NomeCliente,
+               COALESCE(k.TemCPF, FALSE) AS TemCPF, an.Animais
+        FROM {T_CONCILIACAO} P
+        LEFT JOIN cadastro k ON k.Codigo = P.CodigoCliente
+        LEFT JOIN animais an ON an.Codigo = P.CodigoCliente
+        WHERE P.NotaFiscal IS NOT NULL
+        ORDER BY P.NFEmitidaEm IS NOT NULL, P.Data, NomeCliente""").to_dataframe()
 
 
 def sessoes_cliente(client, codigo: int) -> pd.DataFrame:
@@ -542,25 +666,12 @@ def definir_situacao(client, codigo: int, situacao: str) -> None:
 
 
 def definir_nota_fiscal(client, codigo: int, valor: str | None) -> None:
-    """COM_CPF, SEM_CPF ou None (nao precisa de NF). Tirar a NF tambem apaga a marca de 'emitida'."""
-    if valor not in (None, "COM_CPF", "SEM_CPF"):
-        raise ValueError(f"Nota fiscal inválida: {valor}")
+    """NF PADRAO do cliente: COM_CPF, SEM_CPF ou None. So pre-preenche a NF de cada pagamento na conciliacao;
+    quem decide se a NF sai e o pagamento (definir_nf_pagamento). Cria o contato se ainda nao existir."""
+    _validar_nf(valor)
     _garantir_contato(client, codigo)
-    _q(client, f"""UPDATE {T_CONTATOS}
-                   SET NotaFiscal = @v, NFEmitidaNoCiclo = IF(@v IS NULL, NULL, NFEmitidaNoCiclo),
-                       AtualizadoEm = CURRENT_TIMESTAMP()
-                   WHERE CodigoCliente = @codigo""",
+    _q(client, f"UPDATE {T_CONTATOS} SET NotaFiscal = @v, AtualizadoEm = CURRENT_TIMESTAMP() WHERE CodigoCliente = @codigo",
        v=("STRING", valor), codigo=("INT64", int(codigo)))
-
-
-def definir_nf_emitida(client, codigo: int, ciclo: date | None) -> int:
-    """Marca a NF como emitida no ciclo (expira sozinha no ciclo seguinte); None desmarca.
-    So vale para quem tem NF configurada. Devolve quantas linhas mudou (0 = cliente sem NF, ignorado)."""
-    so_com_nf = "" if ciclo is None else " AND NotaFiscal IS NOT NULL"
-    return _dml(client, f"""UPDATE {T_CONTATOS}
-                            SET NFEmitidaNoCiclo = @ciclo, AtualizadoEm = CURRENT_TIMESTAMP()
-                            WHERE CodigoCliente = @codigo{so_com_nf}""",
-                ciclo=("DATE", ciclo), codigo=("INT64", int(codigo)))
 
 
 def definir_nao_cobrar(client, codigo: int, ciclo: date | None) -> None:

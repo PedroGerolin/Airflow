@@ -8,6 +8,7 @@ import os
 import sys
 from datetime import date
 
+import pandas as pd
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
@@ -20,6 +21,12 @@ def _app() -> AppTest:
     # o app guarda consultas em cache por 30 s (st.cache_data); sem limpar, um teste enxerga o estado do anterior
     st.cache_data.clear()
     return AppTest.from_file(os.path.join(AQUI, "..", "app.py"), default_timeout=120)
+
+
+def _ir(at: AppTest, aba: str) -> AppTest:
+    """Troca de aba como o usuario faria (so a aba escolhida e montada) e roda de novo."""
+    at.session_state["aba"] = aba
+    return at.run()
 
 
 def _ha_ciclo_real(c) -> bool:
@@ -38,7 +45,7 @@ def test_app_sem_ciclo():
     assert any("Nenhum ciclo iniciado" in w.value for w in at.sidebar.warning)
     assert any("Iniciar cobrança de" in b.label for b in at.sidebar.button)
     assert any("Inicie a cobrança" in i.value for i in at.info), "fila deveria orientar a iniciar o ciclo"
-    assert len(at.tabs) == 6
+    assert at.session_state["aba"] == "Fila de cobrança", "abre na Fila"
 
 
 def test_app_inicia_ciclo_e_mostra_fila():
@@ -61,15 +68,22 @@ def test_app_inicia_ciclo_e_mostra_fila():
         repo._q(c, f"DELETE FROM {repo.T_CICLOS} WHERE MesReferencia = @m", m=("DATE", sugerido))
 
 
-def test_aba_contatos_renderiza():
+def test_so_a_aba_escolhida_e_montada():
+    """Cada aba roda sozinha (era o que deixava a tela lenta: o st.tabs montava as 6 a cada interacao)."""
     at = _app().run()
     assert not at.exception, at.exception
-    assert len(at.tabs) == 6
+    for aba in ("Fila de cobrança", "Notas fiscais", "Conciliação", "Contatos", "Mensagens", "Histórico"):
+        _ir(at, aba)
+        assert not at.exception, f"{aba}: {at.exception}"
+        assert at.session_state["aba"] == aba
+    _ir(at, "Contatos")
+    assert any("contato(s)" in cap.value for cap in at.caption), "aba Contatos mostra o resumo"
+    assert not any(b.label == "Registrar pagamento" for b in at.button), "a Conciliacao nao roda junto"
 
 
 def test_aba_mensagens_previa_e_marcador_desconhecido():
     """So leitura: mostra o modelo, renderiza a previa sem marcador sobrando e avisa de marcador desconhecido."""
-    at = _app().run()
+    at = _ir(_app().run(), "Mensagens")
     assert not at.exception, at.exception
     at.selectbox(key="msg_editar").select("Inicial").run()
     assert not at.exception, at.exception
@@ -83,62 +97,92 @@ def test_aba_mensagens_previa_e_marcador_desconhecido():
     assert any("pix" in w.value for w in at.warning), "deveria avisar do marcador {pix}, que nao existe mais"
 
 
-def test_aba_notas_fiscais_lista_quem_precisa():
-    """So leitura, com o ciclo real: a aba Notas fiscais mostra os cartoes, inclusive quem ja pagou e falta NF."""
+def test_aba_notas_fiscais_lista_pagamento_com_nf():
+    """Pagamento de mentira (cliente -1) com NF com CPF: aparece pendente na aba Notas fiscais, com o aviso de
+    'sem CPF no cadastro'; desligando 'Só pendentes' e marcando emitida, sai dos pendentes."""
     c = repo.get_client()
-    if not repo.ciclos_iniciados(c):
-        print("  (pulado: nenhum ciclo iniciado)")
-        return
-    if repo.notas_fiscais(c).empty:
-        print("  (pulado: nenhum cliente com NF configurada neste ciclo)")
-        return
-    at = _app().run()
+    pid = repo.registrar_pagamento(c, repo.hoje(), 77.7, "Teste NF", "PIX", -1, nota_fiscal="COM_CPF")
+    try:
+        def linha_teste(at):
+            tabelas = [d.value for d in at.dataframe if "Status NF" in d.value.columns]
+            assert len(tabelas) <= 1, "no maximo uma tabela de NF"
+            if not tabelas:   # nada com esses filtros: a aba mostra um aviso no lugar da tabela
+                return pd.DataFrame(columns=["Status NF"])
+            t = tabelas[0]
+            return t[t["Valor"] == repo.brl(77.7)]
+
+        at = _ir(_app().run(), "Notas fiscais")
+        assert not at.exception, at.exception
+        assert "NF pendente" in [m.label for m in at.metric]
+        teste = linha_teste(at)
+        assert len(teste) == 1 and teste.iloc[0]["Status NF"] == "Pendente"
+        assert teste.iloc[0]["NF"] == "com CPF" and teste.iloc[0]["Avisos"] == "sem CPF no cadastro"
+
+        repo.marcar_nf_emitida(c, pid, True)
+        st.cache_data.clear()
+        at.run()
+        assert linha_teste(at).empty, "emitida sai da lista de pendentes"
+        at.toggle(key="nf_so_pendentes").set_value(False).run()
+        assert linha_teste(at).iloc[0]["Status NF"].startswith("Emitida em")
+    finally:
+        repo._q(c, f"DELETE FROM {repo.T_CONCILIACAO} WHERE PagamentoId = @id", id=("STRING", pid))
+
+
+def _cc(at: AppTest, nome: str) -> str:
+    """Chave atual de um campo do formulario de pagamento (o app troca a versao da chave para limpar o formulario)."""
+    versao = at.session_state["cc_versao"] if "cc_versao" in at.session_state else 0
+    return f"{nome}_v{versao}"
+
+
+def test_aba_conciliacao_formulario():
+    """Sem escolher nenhum cliente real (nunca cria contato sem querer): PIX ja vem escolhido, o valor vem em
+    branco, sem cliente da erro e mantem o que foi digitado, e ao sair e voltar para a aba o formulario limpa."""
+    at = _ir(_app().run(), "Conciliação")
     assert not at.exception, at.exception
-    rotulos = [m.label for m in at.metric]
-    assert "Precisam de NF este mês" in rotulos
-    assert "Já pagaram e falta NF" in rotulos
+    assert at.selectbox(key=_cc(at, "cc_forma")).value == "PIX", "PIX e a forma padrao"
+    assert at.number_input(key=_cc(at, "cc_valor")).value is None, "valor comeca em branco (nada para apagar)"
+    assert at.selectbox(key=_cc(at, "cc_nf_None")).value == repo.NF_SEM, "sem cliente, a NF vem 'sem NF'"
 
-
-def test_aba_notas_fiscais_filtro_situacao():
-    """So leitura: os filtros 'Só pendentes' e 'Situação' (pago / ainda deve) restringem a tabela de verdade."""
-    c = repo.get_client()
-    if not repo.ciclos_iniciados(c):
-        print("  (pulado: nenhum ciclo iniciado)")
-        return
-    nf = repo.notas_fiscais(c)
-    if nf.empty or not nf["Quitado"].any() or not (~nf["Quitado"]).any():
-        print("  (pulado: precisa de pelo menos 1 cliente pago e 1 devendo com NF configurada)")
-        return
-
-    def tabela_nf(at):
-        dfs = [d.value for d in at.dataframe if "Situação" in d.value.columns]
-        assert len(dfs) == 1, "deveria ter exatamente uma tabela com a coluna Situação (a de Notas fiscais)"
-        return dfs[0]
-
-    at = _app().run()
-    assert not at.exception, at.exception
-    at.toggle(key="nf_so_pendentes").set_value(False).run()
-    assert not at.exception, at.exception
-
-    at.radio(key="nf_situacao").set_value("Só quem já pagou").run()
-    assert not at.exception, at.exception
-    assert (tabela_nf(at)["Situação"] == "Pago").all()
-
-    at.radio(key="nf_situacao").set_value("Só quem ainda deve").run()
-    assert not at.exception, at.exception
-    assert (tabela_nf(at)["Situação"] == "Ainda deve").all()
-
-
-def test_aba_conciliacao_valida_campos_sem_tocar_cliente_real():
-    """So valida o formulario (sem escolher nenhum cliente real da lista, pra nunca criar contato sem querer)."""
-    at = _app().run()
-    assert not at.exception, at.exception
-    at.number_input(key="cc_valor").set_value(50.0).run()
-    at.text_input(key="cc_nome_extrato").input("Fulano de Tal").run()
-    botao = next(b for b in at.button if b.label == "Registrar pagamento")
-    botao.click().run()
+    at.number_input(key=_cc(at, "cc_valor")).set_value(50.0)
+    at.text_input(key=_cc(at, "cc_nome_extrato")).input("Fulano de Tal")
+    next(b for b in at.button if b.label == "Registrar pagamento").click().run()
     assert not at.exception, at.exception
     assert any("cliente" in e.value.lower() for e in at.error), "sem escolher cliente, tem que dar erro"
+    assert at.text_input(key=_cc(at, "cc_nome_extrato")).value == "Fulano de Tal", "com erro, o que foi digitado fica"
+
+    _ir(at, "Fila de cobrança")
+    _ir(at, "Conciliação")
+    assert not at.exception, at.exception
+    assert at.text_input(key=_cc(at, "cc_nome_extrato")).value == "", "entrar na aba limpa o formulario"
+    assert at.number_input(key=_cc(at, "cc_valor")).value is None
+
+
+def test_conciliacao_limpa_o_formulario_depois_de_registrar():
+    """Depois de registrar, o formulario volta em branco com CHAVES NOVAS (05/11/2026: so apagar as chaves deixava o
+    navegador com os valores antigos e um pagamento saiu duplicado). Nao grava nada: troca registrar_pagamento por
+    um falso — o AppTest roda o app.py no mesmo processo, entao o `repo` do app e este mesmo modulo."""
+    registrados = []
+    original = repo.registrar_pagamento
+    repo.registrar_pagamento = lambda *args, **kw: registrados.append(args) or "id-falso"
+    try:
+        at = _ir(_app().run(), "Conciliação")
+        codigo = int(repo.clientes_com_animais(repo.get_client())["CodigoCliente"].iloc[0])
+        at.selectbox(key=_cc(at, "cc_cliente")).set_value(codigo).run()
+        assert not at.exception, at.exception
+        versao_antes = _cc(at, "cc_valor")
+        at.number_input(key=_cc(at, "cc_valor")).set_value(840.0)
+        at.selectbox(key=_cc(at, "cc_forma")).select("Dinheiro")
+        at.text_input(key=_cc(at, "cc_nome_extrato")).input("Fulano de Tal")
+        next(b for b in at.button if b.label == "Registrar pagamento").click().run()
+        assert not at.exception, at.exception
+        assert len(registrados) == 1, "registrou uma vez"
+        assert _cc(at, "cc_valor") != versao_antes, "a versao das chaves mudou"
+        assert at.number_input(key=_cc(at, "cc_valor")).value is None, "valor volta em branco"
+        assert at.text_input(key=_cc(at, "cc_nome_extrato")).value == ""
+        assert at.selectbox(key=_cc(at, "cc_forma")).value == "PIX", "forma volta para PIX"
+        assert at.selectbox(key=_cc(at, "cc_cliente")).value is None, "cliente volta para '— selecione —'"
+    finally:
+        repo.registrar_pagamento = original
 
 
 def test_aba_historico_ciclo_em_andamento():
@@ -147,7 +191,7 @@ def test_aba_historico_ciclo_em_andamento():
     if not repo.ciclos_iniciados(c) or repo.ciclos_com_foto(c):
         print("  (pulado: precisa de ciclo real iniciado e sem foto)")
         return
-    at = _app().run()
+    at = _ir(_app().run(), "Histórico")
     assert not at.exception, at.exception
     assert any("em andamento" in i.value for i in at.info), "deveria explicar que o ciclo esta em andamento"
     assert any("Envios registrados" in m.value for m in at.markdown)
@@ -163,11 +207,12 @@ def test_aba_historico_mostra_ciclo_encerrado():
         repo.definir_nota_fiscal(c, -1, "COM_CPF")
         repo.registrar_envio(c, -1, mes, "Inicial", "Maria", "5511999999999", 50.0, "texto que foi enviado")
         assert repo.fechar_ciclo(c, mes) == 1
-        at = _app().run()
+        at = _ir(_app().run(), "Histórico")
         at.selectbox(key="hist_ciclo").select(mes).run()
         assert not at.exception, at.exception
         rotulos = [m.label for m in at.metric]
-        assert "Ainda deviam ao encerrar" in rotulos and "Quitaram" in rotulos and "NF emitida" in rotulos
+        assert "Ainda deviam ao encerrar" in rotulos and "Quitaram" in rotulos
+        assert "NF emitida" not in rotulos, "foto nova nao tem NF (NF e por pagamento desde 04/11/2026)"
         assert any("Foto gravada" in cap.value for cap in at.caption)
         assert any("Envios registrados" in m.value for m in at.markdown)
     finally:

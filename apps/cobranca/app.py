@@ -6,6 +6,7 @@ Toda a logica de dados esta em repo.py; aqui fica so a tela. Desenho e regras de
 import pandas as pd
 import streamlit as st
 
+import nfse
 import repo
 
 st.set_page_config(page_title="Cobrança FisioVet", page_icon="💬", layout="wide")
@@ -68,6 +69,11 @@ def _notas_fiscais(_c):
     return repo.notas_fiscais(_c)
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _emissoes_nfse(_c, ambiente):
+    return repo.emissoes_nfse(_c, ambiente)
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _clientes_busca(_c):
     return repo.clientes_com_animais(_c)
@@ -105,17 +111,12 @@ def avisos_da_linha(linha) -> str:
     if linha["TemBaixaParcial"]:
         itens.append("baixa parcial")
     if linha["NotaFiscal"] == "COM_CPF" and not linha["TemCPF"]:
-        itens.append("NF com CPF, mas sem CPF no cadastro")
+        itens.append("NF padrão com CPF, mas sem CPF no cadastro")
     return ", ".join(itens)
 
 
-def nf_legivel(linha) -> str:
-    """'' (nao precisa) | 'com CPF — PENDENTE' | 'sem CPF — emitida'"""
-    nf = linha["NotaFiscal"]
-    if not isinstance(nf, str) or not nf:
-        return ""
-    tipo = "com CPF" if nf == "COM_CPF" else "sem CPF"
-    return f"{tipo} — {'emitida' if linha['NFStatus'] == 'EMITIDA' else 'PENDENTE'}"
+def tipo_nf(valor) -> str:
+    return {"COM_CPF": "com CPF", "SEM_CPF": "sem CPF"}.get(valor, "") if isinstance(valor, str) else ""
 
 
 def montar_tabela(fila: pd.DataFrame) -> pd.DataFrame:
@@ -128,7 +129,6 @@ def montar_tabela(fila: pd.DataFrame) -> pd.DataFrame:
         "Total em aberto": fila["TotalEmAberto"].map(repo.brl),
         "Desde": fila["MesMaisAntigo"].map(lambda d: f"{d:%m/%Y}" if pd.notna(d) else ""),
         "Estado": fila.apply(estado_legivel, axis=1),
-        "NF": fila.apply(nf_legivel, axis=1),
         "Avisos": fila.apply(avisos_da_linha, axis=1),
     })
 
@@ -157,9 +157,9 @@ def barra_lateral(c, ciclo):
                             f"({r['fotografados']} cliente(s)): veja na aba Histórico.")
                 avisar(msg)
                 recarregar()
-            st.caption("Antes de começar, o app grava a **foto do ciclo atual** (quem foi cobrado, NF, quem quitou) no "
-                       "histórico. Depois o corte anda para o fim do novo mês, e o “não cobrar” e a NF do ciclo anterior "
-                       "expiram. Quem ainda deve meses antigos continua na fila.")
+            st.caption("Antes de começar, o app grava a **foto do ciclo atual** (quem foi cobrado, quem quitou) no "
+                       "histórico. Depois o corte anda para o fim do novo mês, e o “não cobrar” do ciclo anterior "
+                       "expira. Quem ainda deve meses antigos continua na fila.")
         st.divider()
         if st.button("Atualizar dados"):
             recarregar()
@@ -188,22 +188,14 @@ def aba_fila(c, ciclo):
         qtd, total = resumo[estado]
         col.metric(ROTULO_ESTADO[estado], f"{qtd} cliente(s)", repo.brl(total), delta_color="off")
 
-    com_nf = int(fila["NotaFiscal"].notna().sum())
-    if com_nf:
-        pendentes = int((fila["NFStatus"] == "PENDENTE").sum())
-        st.caption(f"Nota fiscal: **{pendentes} pendente(s)** de {com_nf} cliente(s) que precisam de NF neste ciclo.")
-
-    f1, f2, f3, f4 = st.columns([3, 1, 1, 1])
+    f1, f2, f3 = st.columns([3, 1, 1])
     padrao = ["A_COBRAR", "COBRADO", "NAO_COBRAR_NO_CICLO"]
     mostrar_inc = f2.toggle("Mostrar incobráveis", value=False)
-    so_nf = f3.toggle("Só NF pendente", value=False)
-    dias_min = int(f4.number_input("Cobrados há ≥ N dias", min_value=0, value=0, step=1,
+    dias_min = int(f3.number_input("Cobrados há ≥ N dias", min_value=0, value=0, step=1,
                                    help="0 = sem filtro. Ex.: 7 mostra só quem foi cobrado há 7 dias ou mais e ainda deve."))
     escolhidos = f1.multiselect("Estados", repo.ESTADOS, default=padrao + (["INCOBRAVEL"] if mostrar_inc else []),
                                 format_func=lambda e: ROTULO_ESTADO[e], key=f"estados_{mostrar_inc}")
     visiveis = fila[fila["EstadoFila"].isin(escolhidos)]
-    if so_nf:
-        visiveis = visiveis[visiveis["NFStatus"] == "PENDENTE"]
     if dias_min > 0:
         visiveis = visiveis[visiveis["DiasDesdeUltimaCobranca"] >= dias_min]
     visiveis = visiveis.reset_index(drop=True)
@@ -213,7 +205,7 @@ def aba_fila(c, ciclo):
 
     evento = st.dataframe(montar_tabela(visiveis), hide_index=True, use_container_width=True,
                           on_select="rerun", selection_mode="multi-row",
-                          key=f"fila_{mostrar_inc}_{len(escolhidos)}_{so_nf}_{dias_min}")
+                          key=f"fila_{mostrar_inc}_{len(escolhidos)}_{dias_min}")
     linhas = evento.selection.rows
     if not linhas:
         st.caption("Selecione uma ou mais linhas para agir sobre elas.")
@@ -245,20 +237,6 @@ def aba_fila(c, ciclo):
         for cod in codigos:
             repo.definir_situacao(c, cod, "ATIVO")
         avisar(f"{len(codigos)} cliente(s) reativados.")
-        recarregar()
-
-    n1, n2, _, _ = st.columns(4)
-    if n1.button("Marcar NF emitida", use_container_width=True,
-                 help="Vale só para quem tem NF configurada. Expira sozinha quando você iniciar o mês seguinte."):
-        feitos = sum(repo.definir_nf_emitida(c, cod, ciclo) for cod in codigos)
-        ignorados = len(codigos) - feitos
-        avisar(f"NF marcada como emitida em {feitos} cliente(s)."
-               + (f" {ignorados} ignorado(s): sem NF configurada." if ignorados else ""))
-        recarregar()
-    if n2.button("Desmarcar NF emitida", use_container_width=True):
-        for cod in codigos:
-            repo.definir_nf_emitida(c, cod, None)
-        avisar(f"NF desmarcada em {len(codigos)} cliente(s).")
         recarregar()
 
     secao_envio(c, ciclo, sel, codigos)
@@ -383,8 +361,9 @@ def detalhe_cliente(c, linha):
             obs = st.text_input("Observação", value=linha["Observacao"] or "")
             opcoes_nf = [repo.NF_SEM] + list(repo.NF_ROTULOS.values())
             nf_atual = repo.rotulo_nf(linha["NotaFiscal"]) or repo.NF_SEM
-            nf_escolhida = st.selectbox("Nota fiscal", opcoes_nf, index=opcoes_nf.index(nf_atual),
-                                        help="Deixe “sem NF” para quem não precisa de nota.")
+            nf_escolhida = st.selectbox("NF padrão", opcoes_nf, index=opcoes_nf.index(nf_atual),
+                                        help="Só pré-preenche a NF quando você registra um pagamento deste cliente na "
+                                             "Conciliação; lá você pode trocar a cada pagamento.")
             rev = st.checkbox("Marcar como conferido", value=True)
             if st.form_submit_button("Salvar contato", type="primary"):
                 try:
@@ -421,7 +400,7 @@ def aba_contatos(c):
         "Como chamar": vis["NomeContato"],
         "WhatsApp": vis["TelefoneWhatsapp"].map(repo.formatar_telefone),
         "Situacao": vis["Situacao"],
-        "Nota fiscal": vis["NotaFiscal"].map(repo.rotulo_nf),
+        "NF padrão": vis["NotaFiscal"].map(repo.rotulo_nf),
         "Observacao": vis["Observacao"],
         "Conferido": vis["Revisado"],
     })
@@ -435,9 +414,10 @@ def aba_contatos(c):
             "Animais": st.column_config.TextColumn("Animais", help="Todos os animais do cliente. † = falecido.",
                                                    width="medium"),
             "Situacao": st.column_config.SelectboxColumn("Situação", options=list(repo.SITUACOES), required=True),
-            "Nota fiscal": st.column_config.SelectboxColumn(
-                "Nota fiscal", options=[repo.NF_SEM] + list(repo.NF_ROTULOS.values()),
-                help="Em branco = não precisa de NF. Escolha “— sem NF —” para desfazer."),
+            "NF padrão": st.column_config.SelectboxColumn(
+                "NF padrão", options=[repo.NF_SEM] + list(repo.NF_ROTULOS.values()),
+                help="Só pré-preenche a NF dos pagamentos deste cliente na Conciliação (lá dá para trocar a cada "
+                     "pagamento). Escolha “— sem NF —” para desfazer."),
             "Observacao": "Observação",
             "Conferido": st.column_config.CheckboxColumn("Conferido"),
         },
@@ -458,8 +438,8 @@ def aba_contatos(c):
                                     linha["Observacao"], bool(linha["Conferido"]))
                 if "Situacao" in mudancas:
                     repo.definir_situacao(c, int(linha["CodigoCliente"]), linha["Situacao"])
-                if "Nota fiscal" in mudancas:
-                    repo.definir_nota_fiscal(c, int(linha["CodigoCliente"]), repo.nf_do_rotulo(linha["Nota fiscal"]))
+                if "NF padrão" in mudancas:
+                    repo.definir_nota_fiscal(c, int(linha["CodigoCliente"]), repo.nf_do_rotulo(linha["NF padrão"]))
                 salvos += 1
             except ValueError as erro:
                 erros.append(f"{linha['Cliente']}: {erro}")
@@ -557,78 +537,144 @@ def nf_historico(linha) -> str:
     return f"{'com CPF' if nf == 'COM_CPF' else 'sem CPF'} — {'emitida' if linha['NFEmitida'] else 'NÃO emitida'}"
 
 
+def status_nf(emitida_em) -> str:
+    return f"Emitida em {fmt_dt(emitida_em)[:5]}" if pd.notna(emitida_em) else "Pendente"
+
+
+def situacao_nfse(linha) -> str:
+    """Coluna 'NFS-e pelo app': ultima tentativa de emissao pela API (vazio = nunca tentou pelo app)."""
+    st_ = linha.get("Status")
+    if not isinstance(st_, str):
+        return ""
+    if st_ == "EMITIDA":
+        return f"✅ nº {int(linha['NumeroNFSe'])}" if pd.notna(linha.get("NumeroNFSe")) else "✅ emitida"
+    if st_ == "REJEITADA":
+        return f"❌ {str(linha.get('Erros') or '')[:80]}"
+    return "⏳ verificar"  # PENDENTE / INCERTA
+
+
 def montar_tabela_nf(nf: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({
+        "Data do pagamento": nf["Data"].map(lambda d: f"{d:%d/%m/%Y}"),
         "Cliente": nf["NomeCliente"],
         "Animais": nf["Animais"].fillna("").str.replace(", ", " / ", regex=False),
-        "Contato": nf["NomeContato"],
-        "WhatsApp": nf["TelefoneWhatsapp"].map(repo.formatar_telefone),
-        "Sessões no mês": nf["QtdSessoes"],
-        "Valor do mês": nf["ValorTotal"].map(repo.brl),
-        "Situação": nf["Quitado"].map({True: "Pago", False: "Ainda deve"}),
-        "NF": nf["NotaFiscal"].map({"COM_CPF": "com CPF", "SEM_CPF": "sem CPF"}),
-        "Status NF": nf["NFStatus"].map({"PENDENTE": "Pendente", "EMITIDA": "Emitida"}),
+        "Valor": nf["Valor"].map(repo.brl),
+        "Forma": nf["FormaPagamento"],
+        "NF": nf["NotaFiscal"].map(tipo_nf),
+        "Status NF": nf["NFEmitidaEm"].map(status_nf),
+        "Avisos": nf.apply(lambda r: "sem CPF no cadastro" if r["NotaFiscal"] == "COM_CPF" and not r["TemCPF"] else "",
+                           axis=1),
+        "Observação": nf["Observacao"].fillna(""),
+        "NFS-e pelo app": nf.apply(situacao_nfse, axis=1) if "Status" in nf else "",
     })
 
 
-def aba_notas_fiscais(c, ciclo):
-    if not ciclo:
-        st.info("Inicie a cobrança de um mês no menu à esquerda para ver quem precisa de nota fiscal.")
+def bloco_emissao_nfse(c, visivel: pd.DataFrame, ids: list[str]):
+    """Emite as NFS-e selecionadas pela API do Emissor Nacional (nfse.py). Dois passos: pedir e confirmar."""
+    pronto, motivo = nfse.configurado()
+    if not pronto:
+        st.caption(f"Emissão pelo app desligada: {motivo}.")
         return
+    amb = nfse.ambiente()
+    teste = amb == "restrita"
+    rotulo = f"🧾 Emitir NFS-e ({len(ids)})" + (" — TESTE" if teste else "")
+    if st.button(rotulo, use_container_width=True, key="nf_emitir"):
+        st.session_state["nf_emitir_ids"] = ids
+    if st.session_state.get("nf_emitir_ids") != ids:
+        return
+    sel = visivel[visivel["PagamentoId"].isin(ids)]
+    if teste:
+        st.info(f"**Ambiente de TESTE** (produção restrita do governo): {len(ids)} nota(s) de "
+                f"{repo.brl(sel['Valor'].sum())} **sem valor fiscal**. Nada é marcado como emitido.")
+    else:
+        st.warning(f"Emitir **{len(ids)} NFS-e de verdade** ({repo.brl(sel['Valor'].sum())}) no Emissor Nacional. "
+                   "Nota emitida só se desfaz por cancelamento.")
+    k1, k2 = st.columns(2)
+    if k1.button("Confirmar emissão", type="primary", use_container_width=True, key="nf_emitir_sim"):
+        linhas = []
+        with st.spinner("Emitindo..."):
+            for _, p in sel.iterrows():
+                r = nfse.emitir_pagamento(c, p["PagamentoId"])
+                quem = f"{p['NomeCliente']} ({repo.brl(p['Valor'])})"
+                if r.status == "EMITIDA":
+                    linhas.append(f"✅ {quem}: NFS-e nº {r.numero_nfse}")
+                elif r.status == "INCERTA":
+                    linhas.append(f"⏳ {quem}: sem resposta do governo; use “Verificar pendentes” — {'; '.join(r.erros)}")
+                else:
+                    linhas.append(f"❌ {quem}: {'; '.join(r.erros)}")
+        st.session_state.pop("nf_emitir_ids", None)
+        avisar(("**TESTE (sem valor fiscal)**  \n" if teste else "") + "  \n".join(linhas))
+        recarregar()
+    if k2.button("Cancelar", use_container_width=True, key="nf_emitir_nao"):
+        st.session_state.pop("nf_emitir_ids", None)
+        st.rerun()
 
+
+def aba_notas_fiscais(c):
+    st.caption("Uma linha por **pagamento** que pediu nota fiscal. A NF é decidida na aba Conciliação, ao registrar "
+               "o pagamento (vem preenchida com a NF padrão do cliente, mas você troca a cada pagamento): "
+               "quem não pagou não aparece aqui.")
     nf = _notas_fiscais(c)
     if nf.empty:
-        st.info(f"Nenhum cliente com nota fiscal configurada teve sessão em {repo.nome_mes(ciclo)}. "
-                "Configure a nota fiscal na aba Contatos.")
+        st.info("Nenhum pagamento com nota fiscal marcada. Escolha a NF ao registrar o pagamento na aba Conciliação "
+                "(ou selecione um pagamento já registrado lá e use “Aplicar NF”).")
         return
+    if nfse.configurado()[0]:
+        amb = nfse.ambiente()
+        emissoes = _emissoes_nfse(c, amb)
+        nf = nf.merge(emissoes, on="PagamentoId", how="left")
+        abertas = int(emissoes["Status"].isin(["PENDENTE", "INCERTA"]).sum()) if not emissoes.empty else 0
+        st.caption("Emissão pelo app: " + ("**ambiente de TESTE** (notas sem valor fiscal)" if amb == "restrita"
+                                          else "**PRODUÇÃO**") + f" · certificado válido até "
+                   f"{nfse.validade_certificado():%d/%m/%Y}")
+        if abertas and st.button(f"⏳ Verificar {abertas} emissão(ões) sem resposta", key="nf_resolver"):
+            n = nfse.resolver_pendentes(c)
+            avisar(f"{n} emissão(ões) confirmada(s) com o governo.")
+            recarregar()
 
-    st.caption("Mostra quem precisa de NF no mês do ciclo atual, **pago ou não** — diferente da aba Fila, "
-               "que some com quem já quitou. Cliente que paga na hora continua aqui até você marcar a NF.")
-
-    quitados_pendentes = int((nf["Quitado"] & (nf["NFStatus"] == "PENDENTE")).sum())
-    cols = st.columns(4)
-    cols[0].metric("Precisam de NF este mês", len(nf))
-    cols[1].metric("NF pendente", int((nf["NFStatus"] == "PENDENTE").sum()))
-    cols[2].metric("NF emitida", int((nf["NFStatus"] == "EMITIDA").sum()))
-    cols[3].metric("Já pagaram e falta NF", quitados_pendentes, help="O caso que motivou esta aba: "
-                   "cliente quitou o mês mas a NF dele ainda não foi marcada como emitida.")
+    pendentes = nf[nf["NFEmitidaEm"].isna()]
+    cols = st.columns(3)
+    cols[0].metric("NF pendente", len(pendentes), repo.brl(pendentes["Valor"].sum()), delta_color="off")
+    cols[1].metric("NF emitida", int(nf["NFEmitidaEm"].notna().sum()))
+    cols[2].metric("Pendentes com CPF, sem CPF no cadastro",
+                   int(((pendentes["NotaFiscal"] == "COM_CPF") & ~pendentes["TemCPF"]).sum()),
+                   help="Pediram NF com CPF, mas o cliente não tem CPF válido no Simples Vet: cadastre antes de emitir.")
 
     f1, f2 = st.columns(2)
     so_pendentes = f1.toggle("Só pendentes", value=True, key="nf_so_pendentes")
-    situacao = f2.radio("Situação", ["Todos", "Só quem já pagou", "Só quem ainda deve"],
-                        horizontal=True, key="nf_situacao")
+    meses = sorted({d.replace(day=1) for d in nf["Data"]}, reverse=True)
+    mes = f2.selectbox("Mês do pagamento", [None] + meses, key="nf_mes",
+                       format_func=lambda m: "Todos" if m is None else repo.nome_mes(m))
 
-    visivel = nf[nf["NFStatus"] == "PENDENTE"] if so_pendentes else nf
-    if situacao == "Só quem já pagou":
-        visivel = visivel[visivel["Quitado"]]
-    elif situacao == "Só quem ainda deve":
-        visivel = visivel[~visivel["Quitado"]]
+    visivel = pendentes if so_pendentes else nf
+    if mes is not None:
+        visivel = visivel[visivel["Data"].map(lambda d: d.replace(day=1) == mes)]
     visivel = visivel.reset_index(drop=True)
     if visivel.empty:
-        st.success("Nenhuma NF pendente com esses filtros. 🎉" if so_pendentes else "Nenhum cliente com esses filtros.")
+        st.success("Nenhuma NF pendente com esses filtros. 🎉" if so_pendentes else "Nenhum pagamento com esses filtros.")
         return
 
     evento = st.dataframe(montar_tabela_nf(visivel), hide_index=True, use_container_width=True,
-                          on_select="rerun", selection_mode="multi-row", key=f"nf_{so_pendentes}_{situacao}")
+                          on_select="rerun", selection_mode="multi-row", key=f"nf_{so_pendentes}_{mes}")
     linhas = evento.selection.rows
     if not linhas:
         st.caption("Selecione uma ou mais linhas para marcar a NF.")
         return
 
-    sel = visivel.iloc[linhas]
-    codigos = sel["CodigoCliente"].astype(int).tolist()
-    st.subheader(f"{len(codigos)} selecionado(s)")
+    ids = visivel.iloc[linhas]["PagamentoId"].tolist()
+    st.subheader(f"{len(ids)} selecionado(s)")
     b1, b2 = st.columns(2)
     if b1.button("Marcar NF emitida", type="primary", use_container_width=True, key="nf_marcar"):
-        for cod in codigos:
-            repo.definir_nf_emitida(c, cod, ciclo)
-        avisar(f"NF marcada como emitida em {len(codigos)} cliente(s).")
+        for pid in ids:
+            repo.marcar_nf_emitida(c, pid, True)
+        avisar(f"NF marcada como emitida em {len(ids)} pagamento(s).")
         recarregar()
     if b2.button("Desmarcar NF emitida", use_container_width=True, key="nf_desmarcar"):
-        for cod in codigos:
-            repo.definir_nf_emitida(c, cod, None)
-        avisar(f"NF desmarcada em {len(codigos)} cliente(s).")
+        for pid in ids:
+            repo.marcar_nf_emitida(c, pid, False)
+        avisar(f"NF desmarcada em {len(ids)} pagamento(s).")
         recarregar()
+    bloco_emissao_nfse(c, visivel, ids)
 
 
 # ---------------------------------------------------------------- aba: conciliação
@@ -638,46 +684,83 @@ def rotulo_cliente(linha) -> str:
     return f"{linha['Nome']} ({int(linha['CodigoCliente'])}){animais}"
 
 
+OPCOES_NF = [repo.NF_SEM] + list(repo.NF_ROTULOS.values())
+
+
+def limpar_conciliacao():
+    """Faz o formulario de pagamento voltar em branco no proximo rerun, trocando a 'versao' que vai no fim da chave
+    de cada campo: chave nova = campo novo, com o valor padrao. Apagar a chave do st.session_state NAO basta: o
+    navegador continua mostrando (e reenviando) o valor antigo — foi assim que um pagamento saiu duplicado."""
+    st.session_state["cc_versao"] = st.session_state.get("cc_versao", 0) + 1
+
+
+def cc(nome: str) -> str:
+    """Chave de um campo do formulario de pagamento, com a versao atual (ver limpar_conciliacao)."""
+    return f"{nome}_v{st.session_state.get('cc_versao', 0)}"
+
+
+def nf_pagamento(linha) -> str:
+    tipo = tipo_nf(linha["NotaFiscal"])
+    if not tipo:
+        return ""
+    return f"{tipo} — {'emitida' if pd.notna(linha['NFEmitidaEm']) else 'pendente'}"
+
+
 def aba_conciliacao(c):
     st.caption("Substitui a planilha de conciliação: dinheiro que caiu no extrato ou foi repassado por cartão "
-               "na clínica, contra o que está no Simples Vet. **Sem vínculo a uma venda específica** — só o "
-               "controle de \"já dei baixa\" (a NF continua na aba Notas fiscais; aqui ela só é oferecida uma "
-               "vez, ao cadastrar um cliente novo).")
+               "na clínica, contra o que está no Simples Vet. **Sem vínculo a uma venda específica**: controla "
+               "se a baixa foi dada e se este pagamento precisa de nota fiscal (que vai para a aba Notas fiscais).")
 
-    with st.expander("➕ Registrar pagamento", expanded=True):
-        col1, col2, col3 = st.columns(3)
-        data_pag = col1.date_input("Data", value=repo.hoje(), key="cc_data")
-        valor_pag = col2.number_input("Valor (R$)", min_value=0.0, step=1.0, format="%.2f", key="cc_valor")
-        forma_pag = col3.selectbox("Forma de pagamento", repo.FORMAS_PAGAMENTO, key="cc_forma")
-        nome_extrato = st.text_input("Nome como aparece no extrato/comprovante", key="cc_nome_extrato")
-
-        clientes = _clientes_busca(c)
+    with st.container(border=True):
+        st.markdown("**➕ Registrar pagamento**")
+        clientes = _clientes_busca(c).set_index("CodigoCliente", drop=False)
         opcoes = [None] + clientes["CodigoCliente"].tolist()
-        rotulos = {None: "— selecione —"} | {
-            int(r["CodigoCliente"]): rotulo_cliente(r) for _, r in clientes.iterrows()}
-        codigo = st.selectbox("Cliente", opcoes, format_func=lambda cod: rotulos[cod], key="cc_cliente",
-                              help="Busque pelo nome do cliente OU do animal — o nome no extrato quase nunca "
+        rotulos = {None: "— selecione —"} | {int(cod): rotulo_cliente(r) for cod, r in clientes.iterrows()}
+        # o cliente fica FORA do formulario: escolher o cliente e o unico campo que recarrega a tela, para trazer
+        # a NF padrao dele; os outros campos so vao para o servidor ao clicar em "Registrar pagamento"
+        codigo = st.selectbox("Cliente", opcoes, format_func=lambda cod: rotulos[cod], key=cc("cc_cliente"),
+                              help="Busque pelo nome do cliente OU do animal: o nome no extrato quase nunca "
                                    "é igual ao do cadastro.")
-        observacao = st.text_input("Observação (opcional)", key="cc_observacao")
+        cli = clientes.loc[codigo] if codigo is not None else None
+        nf_padrao = cli["NotaFiscal"] if cli is not None and isinstance(cli["NotaFiscal"], str) else None
 
-        nf_escolhida = None
-        cliente_novo = codigo is not None and codigo not in set(_contatos(c)["CodigoCliente"])
-        if cliente_novo:
-            opcoes_nf = [repo.NF_SEM] + list(repo.NF_ROTULOS.values())
-            nf_escolhida = st.selectbox(
-                "Esse cliente ainda não tem contato cadastrado. Precisa de nota fiscal?", opcoes_nf,
-                key="cc_nf_novo", help="Fica salvo para sempre no cadastro do cliente (aba Contatos); "
-                                       "você pode mudar isso depois lá.")
+        with st.form(cc("cc_form"), border=False):
+            col1, col2, col3 = st.columns(3)
+            data_pag = col1.date_input("Data", value=repo.hoje(), format="DD/MM/YYYY", key=cc("cc_data"))
+            valor_pag = col2.number_input("Valor (R$)", value=None, min_value=0.0, step=1.0, format="%.2f",
+                                          placeholder="0,00", key=cc("cc_valor"))
+            forma_pag = col3.selectbox("Forma de pagamento", repo.FORMAS_PAGAMENTO,
+                                       index=repo.FORMAS_PAGAMENTO.index(repo.FORMA_PADRAO), key=cc("cc_forma"))
+            nome_extrato = st.text_input("Nome como aparece no extrato/comprovante", key=cc("cc_nome_extrato"))
+            observacao = st.text_input("Observação (opcional)", key=cc("cc_observacao"))
 
-        if st.button("Registrar pagamento", type="primary"):
+            col_nf, col_padrao = st.columns(2)
+            # a chave muda com o cliente: assim a NF volta para a padrao dele sempre que outro cliente e escolhido
+            nf_rotulo = col_nf.selectbox(
+                "Nota fiscal deste pagamento", OPCOES_NF, key=cc(f"cc_nf_{codigo}"),
+                index=OPCOES_NF.index(repo.rotulo_nf(nf_padrao) or repo.NF_SEM),
+                help="Vem com a NF padrão do cliente; troque se neste pagamento for diferente. Com NF, o pagamento "
+                     "aparece na aba Notas fiscais como pendente.")
+            novo = cli is not None and not bool(cli["TemContato"])
+            salvar_padrao = col_padrao.checkbox(
+                "Usar como NF padrão deste cliente", key=cc("cc_nf_padrao"),
+                help="Grava esta escolha no cadastro do cliente (aba Contatos) para vir preenchida nos próximos "
+                     "pagamentos." + (" Este cliente ainda não tem contato: o contato é criado." if novo else ""))
+            col_padrao.caption("NF padrão hoje: " + (repo.rotulo_nf(nf_padrao) or "sem NF") if cli is not None else "")
+            enviar = st.form_submit_button("Registrar pagamento", type="primary")
+
+        if enviar:
             try:
-                repo.registrar_pagamento(c, data_pag, valor_pag, nome_extrato, forma_pag, codigo, observacao)
+                nf = repo.nf_do_rotulo(nf_rotulo)
+                repo.registrar_pagamento(c, data_pag, valor_pag, nome_extrato, forma_pag, codigo, observacao, nf)
             except ValueError as erro:
                 st.error(str(erro))
             else:
-                if cliente_novo:
-                    repo.definir_nota_fiscal(c, codigo, repo.nf_do_rotulo(nf_escolhida))
-                avisar("Pagamento registrado.")
+                if salvar_padrao and nf != nf_padrao:
+                    repo.definir_nota_fiscal(c, codigo, nf)
+                avisar(f"Pagamento de {repo.brl(valor_pag)} registrado."
+                       + (" NF pendente na aba Notas fiscais." if nf else ""))
+                limpar_conciliacao()
                 recarregar()
 
     so_pendentes = st.toggle("Só baixa pendente", value=True, key="cc_so_pendentes")
@@ -687,15 +770,19 @@ def aba_conciliacao(c):
         return
 
     tabela = pd.DataFrame({
-        "Data": pagtos["Data"], "Valor": pagtos["Valor"].map(repo.brl), "Nome no extrato": pagtos["NomeNoExtrato"],
-        "Forma": pagtos["FormaPagamento"], "Cliente": pagtos["NomeCliente"], "Observação": pagtos["Observacao"].fillna(""),
+        "Data": pagtos["Data"].map(lambda d: f"{d:%d/%m/%Y}"), "Valor": pagtos["Valor"].map(repo.brl),
+        "Nome no extrato": pagtos["NomeNoExtrato"], "Forma": pagtos["FormaPagamento"], "Cliente": pagtos["NomeCliente"],
+        "Animais": pagtos["Animais"].fillna(""), "Observação": pagtos["Observacao"].fillna(""),
         "Baixa": pagtos["BaixaConfirmadaEm"].map(lambda v: "Confirmada" if pd.notna(v) else "Pendente"),
+        "NF": pagtos.apply(nf_pagamento, axis=1),
     })
     evento = st.dataframe(tabela, hide_index=True, use_container_width=True,
                           on_select="rerun", selection_mode="multi-row", key=f"cc_tabela_{so_pendentes}")
     linhas = evento.selection.rows
     if not linhas:
-        st.caption("Selecione uma ou mais linhas para marcar a baixa.")
+        st.session_state.pop("cc_excluir_ids", None)   # sem selecao, nao sobra pedido de exclusao pendurado
+        st.caption("Selecione uma ou mais linhas para marcar a baixa, mudar a NF ou excluir"
+                   + (" (desligue “Só baixa pendente” para ver os já baixados)." if so_pendentes else "."))
         return
 
     ids = pagtos.iloc[linhas]["PagamentoId"].tolist()
@@ -710,6 +797,38 @@ def aba_conciliacao(c):
             repo.confirmar_baixa_pagamento(c, pid, False)
         avisar(f"Baixa desmarcada em {len(ids)} pagamento(s).")
         recarregar()
+
+    n1, n2 = st.columns(2)
+    nf_lote = n1.selectbox("Nota fiscal dos selecionados", OPCOES_NF, key="cc_nf_lote",
+                           help="Para corrigir ou marcar a NF de pagamentos já registrados. “— sem NF —” tira a NF "
+                                "(e a marca de emitida).")
+    n2.write("")  # alinha o botao com a caixa ao lado
+    if n2.button(f"Aplicar NF ({len(ids)})", use_container_width=True):
+        nf = repo.nf_do_rotulo(nf_lote)
+        for pid in ids:
+            repo.definir_nf_pagamento(c, pid, nf)
+        avisar(f"NF de {len(ids)} pagamento(s): {repo.rotulo_nf(nf) or 'sem NF'}.")
+        recarregar()
+
+    # excluir e em dois passos (pedir -> confirmar), porque apaga a linha de vez (inclusive a NF dela)
+    if st.button(f"🗑️ Excluir ({len(ids)})", key="cc_excluir"):
+        st.session_state["cc_excluir_ids"] = ids
+    if st.session_state.get("cc_excluir_ids") == ids:
+        escolhidos = tabela.iloc[linhas]
+        with st.container(border=True):
+            st.warning(f"Excluir {len(ids)} pagamento(s)? Use para registro duplicado ou feito por engano. "
+                       "Some da conciliação e da aba Notas fiscais.")
+            st.dataframe(escolhidos[["Data", "Valor", "Cliente", "Animais", "Forma", "NF"]], hide_index=True,
+                         use_container_width=True)
+            e1, e2 = st.columns(2)
+            if e1.button("Confirmar exclusão", type="primary", use_container_width=True, key="cc_excluir_sim"):
+                apagados = sum(repo.excluir_pagamento(c, pid) for pid in ids)
+                st.session_state.pop("cc_excluir_ids", None)
+                avisar(f"{apagados} pagamento(s) excluído(s).")
+                recarregar()
+            if e2.button("Cancelar", use_container_width=True, key="cc_excluir_nao"):
+                st.session_state.pop("cc_excluir_ids", None)
+                st.rerun()
 
 
 def aba_historico(c, ciclo):
@@ -727,13 +846,15 @@ def aba_historico(c, ciclo):
     if mes in fotos:
         h = _historico(c, mes)
         aberto = h[h["SituacaoFinal"] == "EM_ABERTO"]
+        # NF por ciclo so existe nas fotos de antes de 04/11/2026; depois, o historico de NF fica na aba Notas fiscais
         precisam_nf = h[h["NotaFiscal"].notna()]
-        cols = st.columns(5)
+        cols = st.columns(5 if len(precisam_nf) else 4)
         cols[0].metric("Clientes no ciclo", len(h))
         cols[1].metric("Cobrados", int((h["QtdEnvios"] > 0).sum()), f"{int(h['QtdEnvios'].sum())} envio(s)", delta_color="off")
         cols[2].metric("Ainda deviam ao encerrar", len(aberto), repo.brl(aberto["EmAbertoNoFechamento"].sum()), delta_color="off")
         cols[3].metric("Quitaram", int((h["SituacaoFinal"] == "QUITADO").sum()))
-        cols[4].metric("NF emitida", f"{int(precisam_nf['NFEmitida'].sum())} de {len(precisam_nf)}")
+        if len(precisam_nf):
+            cols[4].metric("NF emitida", f"{int(precisam_nf['NFEmitida'].sum())} de {len(precisam_nf)}")
         tabela = pd.DataFrame({
             "Cliente": h["NomeCliente"],
             "Envios": h["QtdEnvios"],
@@ -747,11 +868,13 @@ def aba_historico(c, ciclo):
             "Marcações": h.apply(lambda r: ", ".join(x for x, ativo in (("não cobrar no ciclo", r["NaoCobrarNoCiclo"]),
                                                                         ("incobrável", r["Incobravel"])) if ativo), axis=1),
         })
+        if not len(precisam_nf):
+            tabela = tabela.drop(columns="NF")
         st.dataframe(tabela, hide_index=True, use_container_width=True)
         st.caption(f"Foto gravada ao iniciar o ciclo seguinte ({fmt_dt(h['FechadoEm'].iloc[0])}). "
                    "Ela não muda depois: é o retrato de como o ciclo terminou.")
     elif mes == ciclo:
-        st.info("Este ciclo está em andamento: o estado atual está na aba **Fila**. A foto do ciclo (quem foi cobrado, NF, "
+        st.info("Este ciclo está em andamento: o estado atual está na aba **Fila**. A foto do ciclo (quem foi cobrado, "
                 "quem quitou) é gravada automaticamente quando você iniciar o ciclo seguinte.")
     else:
         st.info("Este ciclo não tem foto (foi encerrado antes do histórico existir). Os envios registrados aparecem abaixo.")
@@ -772,6 +895,16 @@ def aba_historico(c, ciclo):
 
 # ---------------------------------------------------------------- principal
 
+ABAS = {
+    "Fila de cobrança": aba_fila,
+    "Notas fiscais": lambda c, ciclo: aba_notas_fiscais(c),
+    "Conciliação": lambda c, ciclo: aba_conciliacao(c),
+    "Contatos": lambda c, ciclo: aba_contatos(c),
+    "Mensagens": aba_mensagens,
+    "Histórico": aba_historico,
+}
+
+
 def main():
     c = cliente()
     ciclo = max(_ciclos(c)) if _ciclos(c) else None
@@ -782,20 +915,14 @@ def main():
         st.success(aviso)
 
     barra_lateral(c, ciclo)
-    tab_fila, tab_nf, tab_conciliacao, tab_contatos, tab_mensagens, tab_historico = st.tabs(
-        ["Fila de cobrança", "Notas fiscais", "Conciliação", "Contatos", "Mensagens", "Histórico"])
-    with tab_fila:
-        aba_fila(c, ciclo)
-    with tab_nf:
-        aba_notas_fiscais(c, ciclo)
-    with tab_conciliacao:
-        aba_conciliacao(c)
-    with tab_contatos:
-        aba_contatos(c)
-    with tab_mensagens:
-        aba_mensagens(c, ciclo)
-    with tab_historico:
-        aba_historico(c, ciclo)
+    # Abas escolhidas NO SERVIDOR (e nao st.tabs): o st.tabs monta as 6 abas a cada interacao (cada campo
+    # preenchido refazia as consultas de todas) e volta para a primeira quando algo acima dele muda. Aqui so a
+    # aba escolhida roda, a escolha fica guardada e da para saber quando se ENTRA numa aba.
+    aba = st.radio("Aba", list(ABAS), horizontal=True, key="aba", label_visibility="collapsed")
+    if aba == "Conciliação" and st.session_state.get("aba_anterior") != "Conciliação":
+        limpar_conciliacao()   # entrou na Conciliacao: formulario em branco
+    st.session_state["aba_anterior"] = aba
+    ABAS[aba](c, ciclo)
 
 
 main()

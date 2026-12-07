@@ -108,7 +108,7 @@ Recriar em outro projeto: trocar `gerolingcp` nos comandos e nos `.sql`, e rodar
 
 ## 5. Backup das tabelas do app (`FisioVet_App` → GCS)
 
-Vendas, clientes e faturamento são refeitos todo dia; **contatos, envios, ciclos, ciclos_historico e mensagens são o trabalho do usuário** e não
+Vendas, clientes e faturamento são refeitos todo dia; **contatos, envios, ciclos, ciclos_historico, mensagens e conciliacao_pagamentos são o trabalho do usuário** e não
 existem em outro lugar (o BigQuery só guarda 7 dias de histórico). Por isso a DAG `fisiovet` tem a tarefa `backup_tabelas_do_app`
 (`plugins/common/backup.py`), um **ramo paralelo** `start_task → backup → end_task`: se falhar, a execução aparece como falha, sem bloquear o dbt.
 
@@ -128,21 +128,28 @@ existem em outro lugar (o BigQuery só guarda 7 dias de histórico). Por isso a 
       gerolingcp:FisioVet_App.contatos_restaurada "$D/contatos/part-*.parquet"
   # conferir a tabela _restaurada; depois: INSERT INTO ...contatos SELECT * FROM ...contatos_restaurada (na tabela recriada pelos scripts sql/)
   ```
-  A tabela carregada do Parquet **não traz** as descrições/`NOT NULL` do DDL: para restaurar de verdade, recrie a tabela pelos scripts `sql/01…07` e insira a partir da `_restaurada`.
+  A tabela carregada do Parquet **não traz** as descrições/`NOT NULL` do DDL: para restaurar de verdade, recrie a tabela pelos scripts `sql/01…09` e insira a partir da `_restaurada`.
 
 ## 6. Conciliação de pagamentos (`conciliacao_pagamentos`)
 
 Substitui a planilha onde o usuário conciliava dinheiro recebido (extrato bancário ou repasse de
 comprovante de cartão na clínica) contra o Simples Vet. **Sem vínculo a uma venda específica**
-(decisão do usuário, 05/10/2026): um pagamento pode cobrir várias sessões/animais, então o único
-controle é "já dei baixa no Simples Vet?". A nota fiscal **não** é rastreada aqui — reaproveita
-`contatos.NotaFiscal` (aba Notas fiscais); esta tela só oferece configurar a NF na hora em que
-cadastra um cliente novo, pra fechar a lacuna de quem nunca deve nada e por isso nunca ganhava
-`contatos` (só quem tinha débito ganhava, no seed original).
+(decisão do usuário, 05/10/2026): um pagamento pode cobrir várias sessões/animais, então o
+controle é "já dei baixa no Simples Vet?" e, desde 04/11/2026, **a NF deste pagamento**.
+
+**NF por pagamento (`09_nf_por_pagamento.sql`, 04/11/2026).** Antes a NF era por cliente e por ciclo
+(`contatos.NotaFiscal` + `contatos.NFEmitidaNoCiclo`, view `cobranca_notas_fiscais`). Agora a decisão é
+tomada em cada pagamento: `conciliacao_pagamentos` ganhou `NotaFiscal` (`COM_CPF`/`SEM_CPF`/NULL) e
+`NFEmitidaEm` (NULL = pendente). `contatos.NotaFiscal` virou só a **NF padrão** que pré-preenche o campo;
+`NFEmitidaNoCiclo` ficou descontinuada (não apagada: as fotos antigas do histórico vieram dela). O script
+também faz `DROP VIEW` da `cobranca_notas_fiscais`: o dbt **não apaga** a view quando o model é removido.
+Nada foi migrado: os pagamentos já registrados ficaram sem NF (decisão do usuário, que marca à mão).
 
 ```bash
-SQL=$'\n'"$(cat gcp_setup/sql/08_conciliacao_pagamentos.sql)"
-bq query --project_id=gerolingcp --location=US --nouse_legacy_sql "$SQL"
+for f in 08_conciliacao_pagamentos 09_nf_por_pagamento; do
+  SQL=$'\n'"$(cat gcp_setup/sql/$f.sql)"
+  bq query --project_id=gerolingcp --location=US --nouse_legacy_sql "$SQL"
+done
 ```
 
 `FormaPagamento` usa a mesma lista cadastrada no Simples Vet (conferida contra a tela de cadastro
@@ -150,3 +157,27 @@ e os valores reais de `sales.FormaPagamento`, ignorando combinações tipo "Dinh
 uma venda paga por 2 formas, aqui cada pagamento é lançado separado): Cheque, Dinheiro, PIX, Uso de
 crédito, e as 8 variações Pagseguro (Cabal/Elo/Hipercard/Master Card/Visa × Crédito/Débito, exceto
 Hipercard Débito, que não existe cadastrada). Lista em `repo.FORMAS_PAGAMENTO`.
+
+## 7. Emissão de NFS-e pelo app (`nfse_emissoes`, 06/12/2026)
+
+O app emite a NFS-e de um pagamento pela **API do Emissor Nacional** (Sefin Nacional, `POST /nfse`), sem passar
+pelo site. Não envolve IAM novo: a tabela fica no `FisioVet_App`, onde a `cobranca-app` já escreve. Uma linha
+por **tentativa** (`PENDENTE` antes de enviar, para reservar o número da DPS; depois `EMITIDA`/`REJEITADA`/`INCERTA`).
+Entra no backup diário (`backup.TABELAS`).
+
+```bash
+SQL=$'\n'"$(cat gcp_setup/sql/10_nfse_emissoes.sql)"
+bq query --project_id=gerolingcp --location=US --nouse_legacy_sql "$SQL"
+```
+
+Fora do GCP (tudo em `credential/`, gitignorado, montado só-leitura no container do app):
+- `nfse_certificado.pfx`: certificado **e-CNPJ A1** da empresa, exportado do Windows (`certmgr.msc` → Pessoal →
+  Certificados → Exportar → "Sim, exportar a chave privada" → .PFX com senha). A senha fica na variável de usuário
+  do Windows `NFSE_PFX_PASSWORD`, que o `apps/cobranca/docker-compose.yaml` repassa. **Vence em 18/05/2027**: ao renovar,
+  exportar o novo por cima e recriar o container.
+- `nfse_prestador.json`: CNPJ, inscrição municipal, códigos de serviço (`080201`/`003`/NBS `122051900`), regime do
+  Simples, série da DPS do app (`1`; o Emissor Web usa `70000`). Copiados de notas emitidas no site.
+
+O ambiente vem de `NFSE_AMBIENTE` (variável do Windows): **padrão `restrita`** (testes do governo, sem valor fiscal);
+nota de verdade só com `producao`. Os números 1–5 da série 1 da produção restrita foram gastos no protótipo manual e
+estão registrados na tabela (linha `teste-prototipo-2026-12-06`), para o app não repeti-los.
