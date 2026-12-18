@@ -123,6 +123,39 @@ app.detalhe_cliente(c, fila.iloc[0])
     assert any("Sessões em aberto" in m.value for m in at.markdown)
 
 
+def test_selecao_de_tabela_apos_mudanca_dos_dados():
+    """18/12/2026: dar baixa com 'Só baixa pendente' encolhia a tabela, mas a selecao (POSICOES de linha) continuava
+    e o iloc estourava ('positional indexers are out-of-bounds'). Agora: (1) recarregar() troca a versao da chave
+    das tabelas (selecao zerada); (2) posicao fora da tabela descarta a selecao com aviso, nunca age em outra linha.
+    O AppTest nao clica em linha: a selecao e simulada com um objeto no formato do evento do st.dataframe."""
+    script = f"""
+import sys
+from types import SimpleNamespace
+sys.path.insert(0, {os.path.join(AQUI, "..")!r})
+import pandas as pd
+import streamlit as st
+import app
+df = pd.DataFrame({{"x": [1, 2]}})
+st.session_state.setdefault("passo", 0)
+st.session_state["passo"] += 1
+if st.session_state["passo"] == 1:
+    st.write(f"chave antes {{app.chave_tabela('t')}}")
+    app.linhas_selecionadas(SimpleNamespace(selection=SimpleNamespace(rows=[5])), df)   # descarta e reroda
+    st.write("NAO DEVIA CHEGAR AQUI")
+else:
+    st.write(f"chave depois {{app.chave_tabela('t')}}")
+    st.write(f"validas {{app.linhas_selecionadas(SimpleNamespace(selection=SimpleNamespace(rows=[0, 1])), df)}}")
+"""
+    at = AppTest.from_string(script, default_timeout=60).run()
+    assert not at.exception, at.exception
+    textos = [m.value for m in at.markdown]
+    assert not any("NAO DEVIA" in t for t in textos), textos
+    assert at.session_state["sel_versao"] == 1
+    assert "aviso" in at.session_state and "selecione" in at.session_state["aviso"]
+    assert any(t.startswith("chave depois") and "t_s1" in t for t in textos), textos
+    assert any(t.startswith("validas") and "[0, 1]" in t for t in textos), textos
+
+
 def test_aba_outras_mensagens():
     """So leitura: a aba lista clientes para a mensagem do tipo OUTRA e os filtros rodam sem erro."""
     at = _ir(_app().run(), "Outras mensagens")

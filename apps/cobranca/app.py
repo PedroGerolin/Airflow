@@ -101,8 +101,29 @@ def avisar(texto: str):
 
 
 def recarregar():
+    """Relê os dados e limpa a seleção de todas as tabelas. A seleção guarda POSIÇÕES de linha (0, 3, 7…), não
+    quais pagamentos/clientes eram: se a tabela muda (a baixa some de “Só baixa pendente”), a posição antiga aponta
+    para outra linha ou para fora da tabela. Desde o Streamlit 1.68 a seleção sobrevive à troca dos dados (antes a
+    tabela nova nascia sem seleção); por isso a chave de cada tabela leva uma versão, trocada aqui (18/12/2026)."""
+    st.session_state["sel_versao"] = st.session_state.get("sel_versao", 0) + 1
     st.cache_data.clear()
     st.rerun()
+
+
+def chave_tabela(nome: str) -> str:
+    """Chave de uma tabela com seleção: muda a cada recarregar(), e a tabela volta sem nada selecionado."""
+    return f"{nome}_s{st.session_state.get('sel_versao', 0)}"
+
+
+def linhas_selecionadas(evento, df) -> list[int]:
+    """Posições selecionadas, só se ainda existirem na tabela. Se alguma caiu fora (os dados mudaram sem passar
+    por recarregar, ex.: cache expirado), descarta a seleção inteira em vez de agir sobre a linha errada."""
+    linhas = list(evento.selection.rows)
+    if any(i >= len(df) for i in linhas):
+        st.session_state["sel_versao"] = st.session_state.get("sel_versao", 0) + 1
+        avisar("A tabela mudou desde a seleção; selecione as linhas de novo.")
+        st.rerun()
+    return linhas
 
 
 def estado_legivel(linha) -> str:
@@ -216,8 +237,8 @@ def aba_fila(c, ciclo):
 
     evento = st.dataframe(formatada(montar_tabela(visiveis), dinheiro=["Total em aberto"], mes_ano=["Desde"]), hide_index=True, use_container_width=True,
                           on_select="rerun", selection_mode="multi-row",
-                          key=f"fila_{mostrar_inc}_{len(escolhidos)}_{dias_min}")
-    linhas = evento.selection.rows
+                          key=chave_tabela(f"fila_{mostrar_inc}_{len(escolhidos)}_{dias_min}"))
+    linhas = linhas_selecionadas(evento, visiveis)
     if not linhas:
         st.caption("Selecione uma ou mais linhas para agir sobre elas.")
         return
@@ -631,8 +652,8 @@ def aba_outras_mensagens(c, ciclo):
     st.caption(f"{len(v)} cliente(s)")
     evento = st.dataframe(formatada(tabela, datas=["Último atendimento"], data_hora=["Recebeu esta mensagem"]),
                           hide_index=True, use_container_width=True, on_select="rerun",
-                          selection_mode="multi-row", key=f"av_tab_{nome_msg}_{meses}_{rankings}_{sem_autorizacao}_{nao_receberam}_{busca}")
-    linhas = evento.selection.rows
+                          selection_mode="multi-row", key=chave_tabela(f"av_tab_{nome_msg}_{meses}_{rankings}_{sem_autorizacao}_{nao_receberam}_{busca}"))
+    linhas = linhas_selecionadas(evento, v)
     if not linhas:
         st.caption("Selecione os clientes que vão receber a mensagem.")
         return
@@ -871,8 +892,8 @@ def aba_notas_fiscais(c):
         return
 
     evento = st.dataframe(formatada(montar_tabela_nf(visivel), dinheiro=["Valor"], datas=["Data do pagamento"]), hide_index=True, use_container_width=True,
-                          on_select="rerun", selection_mode="multi-row", key=f"nf_{so_pendentes}_{mes}")
-    linhas = evento.selection.rows
+                          on_select="rerun", selection_mode="multi-row", key=chave_tabela(f"nf_{so_pendentes}_{mes}"))
+    linhas = linhas_selecionadas(evento, visivel)
     if not linhas:
         st.caption("Selecione uma ou mais linhas para marcar a NF.")
         return
@@ -1048,8 +1069,8 @@ def aba_conciliacao(c):
         "NF": pagtos.apply(nf_pagamento, axis=1),
     })
     evento = st.dataframe(formatada(tabela, dinheiro=["Valor"], datas=["Data"]), hide_index=True, use_container_width=True,
-                          on_select="rerun", selection_mode="multi-row", key=f"cc_tabela_{so_pendentes}")
-    linhas = evento.selection.rows
+                          on_select="rerun", selection_mode="multi-row", key=chave_tabela(f"cc_tabela_{so_pendentes}"))
+    linhas = linhas_selecionadas(evento, pagtos)
     if not linhas:
         st.session_state.pop("cc_excluir_ids", None)   # sem selecao, nao sobra pedido de exclusao pendurado
         st.caption("Selecione uma ou mais linhas para marcar a baixa, mudar a NF ou excluir"
@@ -1200,4 +1221,5 @@ def main():
     ABAS[aba](c, ciclo)
 
 
-main()
+if __name__ == "__main__":   # o Streamlit roda o arquivo como __main__; os testes importam sem montar a tela
+    main()
