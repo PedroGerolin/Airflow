@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py repo.py nfse.py ./
+COPY app.py repo.py nfse.py danfse.py danfse_logo.png ./
 COPY nfse_xsd ./nfse_xsd
 COPY tests ./tests
 

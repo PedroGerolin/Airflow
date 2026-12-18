@@ -107,13 +107,37 @@ def test_assinatura_confere():
     assert ok.signed_xml.get("Id") == nfse.id_dps(CFG, 1, 3)
 
 
-def test_tomador_exige_cpf_de_11_digitos():
-    for ruim in ("", None, "123.456.789-09", "1234567890"):
+def test_tomador_exige_cpf_ou_cnpj_valido():
+    for ruim in ("", None, "1234567890", "11144477736", "11111111111", "11222333000180", "00000000000000"):
         try:
             nfse.Tomador(ruim, "x")
         except ValueError:
             continue
-        raise AssertionError(f"aceitou CPF {ruim!r}")
+        raise AssertionError(f"aceitou documento {ruim!r}")
+    assert nfse.Tomador("111.444.777-35", "x").doc == "11144477735", "aceita com pontuacao, guarda so digitos"
+    assert nfse.Tomador("11.222.333/0001-81", "Empresa").tag == "CNPJ"
+    try:
+        nfse.Tomador("11144477735", "  ")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("nome vazio deveria ser recusado")
+
+
+def test_documento_valido_e_mascara():
+    assert nfse.documento_valido("529.982.247-25") == "52998224725"
+    assert nfse.documento_valido("52998224724") is None, "digito verificador errado"
+    assert nfse.documento_valido("11.222.333/0001-81") == "11222333000181"
+    assert nfse.mascarar_documento("52998224725") == "***.982.247-**", "CPF: so o miolo aparece"
+    assert nfse.mascarar_documento("11222333000181") == "11.222.333/0001-81", "CNPJ e de empresa: inteiro"
+
+
+def test_tomador_cnpj_vai_na_tag_cnpj_e_passa_no_xsd():
+    tomador = nfse.Tomador("11222333000181", "EMPRESA PAGADORA LTDA")
+    for amb in ("restrita", "producao"):
+        xml = nfse.montar_dps(CFG, amb, 1, 9, Decimal("190"), tomador)
+        assert b"<toma><CNPJ>11222333000181</CNPJ><xNome>EMPRESA PAGADORA LTDA</xNome></toma>" in xml
+        assert nfse.validar(nfse.assinar(xml, CHAVE, CERT), amb) == [], amb
 
 
 def test_leitura_dos_erros_da_api():
@@ -132,9 +156,11 @@ def test_travas_de_emitir_pagamento():
         repo.proximo_numero_dps = lambda *a: chamou_numero.append(1) or 1
         casos = [
             (None, None, "nao encontrado"),
-            ({"NotaFiscal": None, "NFEmitidaEm": None, "CPF": None, "Nome": "X", "Valor": 1}, None, "nao pede NF"),
-            ({"NotaFiscal": "COM_CPF", "NFEmitidaEm": None, "CPF": None, "Nome": "X", "Valor": 1}, None, "CPF"),
-            ({"NotaFiscal": "SEM_CPF", "NFEmitidaEm": None, "CPF": None, "Nome": "X", "Valor": 1}, "EMITIDA", "ja existe"),
+            ({"NotaFiscal": None, "NFEmitidaEm": None, "Doc": None, "OutroTomador": False, "Nome": "X", "Valor": 1}, None, "nao pede NF"),
+            ({"NotaFiscal": "COM_CPF", "NFEmitidaEm": None, "Doc": None, "OutroTomador": False, "Nome": "X", "Valor": 1}, None, "CPF"),
+            ({"NotaFiscal": "COM_CPF", "NFEmitidaEm": None, "Doc": "52998224724", "OutroTomador": True, "Nome": "X",
+              "Valor": 1}, None, "outra pessoa"),
+            ({"NotaFiscal": "SEM_CPF", "NFEmitidaEm": None, "Doc": None, "OutroTomador": False, "Nome": "X", "Valor": 1}, "EMITIDA", "ja existe"),
         ]
         for dados, ativa, trecho in casos:
             repo.dados_para_nfse = lambda c, pid, d=dados: d

@@ -19,7 +19,7 @@ DATASET = "FisioVet_App"
 BUCKET = "gerolin_etl"
 PREFIXO = "_backup/FisioVet_App"
 # conciliacao_pagamentos entrou em 04/11/2026: existia desde 05/10/2026 e tinha ficado de fora do backup
-TABELAS = ["contatos", "ciclos", "ciclos_historico", "envios", "mensagens", "configuracoes", "conciliacao_pagamentos",
+TABELAS = ["contatos", "ciclos", "ciclos_historico", "envios", "envios_avulsos", "mensagens", "configuracoes", "conciliacao_pagamentos",
            "nfse_emissoes"]
 
 

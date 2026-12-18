@@ -72,7 +72,8 @@ def test_so_a_aba_escolhida_e_montada():
     """Cada aba roda sozinha (era o que deixava a tela lenta: o st.tabs montava as 6 a cada interacao)."""
     at = _app().run()
     assert not at.exception, at.exception
-    for aba in ("Fila de cobrança", "Notas fiscais", "Conciliação", "Contatos", "Mensagens", "Histórico"):
+    for aba in ("Fila de cobrança", "Notas fiscais", "Conciliação", "Contatos", "Outras mensagens", "Mensagens",
+                "Histórico"):
         _ir(at, aba)
         assert not at.exception, f"{aba}: {at.exception}"
         assert at.session_state["aba"] == aba
@@ -88,13 +89,51 @@ def test_aba_mensagens_previa_e_marcador_desconhecido():
     at.selectbox(key="msg_editar").select("Inicial").run()
     assert not at.exception, at.exception
     texto = at.text_area(key="m_texto_Inicial")
-    assert "{lista_sessoes}" in texto.value and "{animais}" in texto.value
+    # o texto e o modelo REAL do usuario: basta ter as sessoes e algum marcador de pet (em 07/12 {animais} virou {do_pet})
+    assert "{lista_sessoes}" in texto.value and any(m in texto.value for m in ("{animais}", "{do_pet}", "{o_pet}"))
     previas = [c.value for c in at.code if "Bom dia" in c.value]
     assert previas and "{" not in previas[0], "a previa tem que ter todos os marcadores resolvidos"
     assert not any("não conhece" in w.value for w in at.warning), "modelo padrao nao tem marcador desconhecido"
     texto.input("Oi {nome_contato}, chave {pix} e {total}").run()   # nao salva: so digita
     assert not at.exception, at.exception
     assert any("pix" in w.value for w in at.warning), "deveria avisar do marcador {pix}, que nao existe mais"
+
+
+def test_detalhe_do_cliente_da_fila():
+    """O detalhe (sessoes em aberto + contato) so aparece com 1 linha selecionada, e o AppTest nao clica em linha de
+    tabela: por isso aqui o detalhe e chamado direto, com um cliente REAL da fila (so leitura). Em 18/12/2026 ele
+    quebrava ('Length mismatch') porque a consulta de sessoes ganhou a coluna Sexo e o renomear era por posicao."""
+    c = repo.get_client()
+    if not repo.ciclos_iniciados(c) or repo.fila(c).empty:
+        print("  (pulado: sem ciclo ou fila vazia)")
+        return
+    script = f"""
+import sys
+sys.path.insert(0, {os.path.join(AQUI, "..")!r})
+import streamlit as st
+import repo
+import app
+c = repo.get_client()
+fila = repo.fila(c)
+app.detalhe_cliente(c, fila.iloc[0])
+"""
+    st.cache_data.clear()
+    at = AppTest.from_string(script, default_timeout=180).run()
+    assert not at.exception, at.exception
+    assert any("Sessões em aberto" in m.value for m in at.markdown)
+
+
+def test_aba_outras_mensagens():
+    """So leitura: a aba lista clientes para a mensagem do tipo OUTRA e os filtros rodam sem erro."""
+    at = _ir(_app().run(), "Outras mensagens")
+    assert not at.exception, at.exception
+    if not at.selectbox:
+        assert any("Nenhuma mensagem" in i.value for i in at.info)
+        return
+    at.number_input(key="av_meses").set_value(0).run()
+    at.toggle(key="av_sem_aut").set_value(False).run()
+    assert not at.exception, at.exception
+    assert len(at.dataframe) == 1, "tabela de clientes"
 
 
 def test_aba_notas_fiscais_lista_pagamento_com_nf():

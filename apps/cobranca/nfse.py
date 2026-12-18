@@ -15,6 +15,9 @@ NFSE_LEIAUTE_PRODUCAO para 'rtc' e atualize nfse_xsd/producao.
 
 Segredos: o .pfx e a configuracao do prestador ficam em credential/ (fora do git) e entram so-leitura no container; a
 senha do .pfx vem de NFSE_PFX_PASSWORD. O CPF do tomador sai do cadastro so para ir na nota: nunca e mostrado.
+
+Tomador (quem recebe a nota): o do cadastro do Simples Vet ou, se o pagamento tiver TomadorDoc/TomadorNome (desde
+07/12/2026), outra pessoa ou empresa: CPF (11 digitos) ou CNPJ (14). Os digitos verificadores sao conferidos.
 """
 from __future__ import annotations
 
@@ -40,7 +43,39 @@ URLS = {
 }
 XSD_DIR = Path(__file__).parent / "nfse_xsd"
 VERSAO_APP = "FisioVetCobranca1.0"  # verAplic: ate 20 caracteres
-CPF_RE = re.compile(r"^\d{11}$")
+
+
+def _dv_ok(doc: str, pesos_1: list[int], pesos_2: list[int]) -> bool:
+    """Confere os 2 digitos verificadores (modulo 11) de CPF/CNPJ."""
+    for pesos in (pesos_1, pesos_2):
+        n = len(pesos)
+        resto = sum(int(d) * p for d, p in zip(doc[:n], pesos)) % 11
+        if int(doc[n]) != (0 if resto < 2 else 11 - resto):
+            return False
+    return True
+
+
+def documento_valido(texto) -> str | None:
+    """So os digitos de um CPF (11) ou CNPJ (14) VALIDO (digitos verificadores certos), ou None. Recusa sequencias
+    repetidas (111.111.111-11 passa no calculo, mas nao existe)."""
+    doc = re.sub(r"\D", "", str(texto or ""))
+    if len(doc) not in (11, 14) or len(set(doc)) == 1:
+        return None
+    if len(doc) == 11:
+        ok = _dv_ok(doc, list(range(10, 1, -1)), list(range(11, 1, -1)))
+    else:
+        ok = _dv_ok(doc, [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2], [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2])
+    return doc if ok else None
+
+
+def mascarar_documento(doc) -> str:
+    """Para mostrar na tela: CPF mascarado (***.444.777-**); CNPJ e de empresa, aparece inteiro."""
+    doc = re.sub(r"\D", "", str(doc or ""))
+    if len(doc) == 11:
+        return f"***.{doc[3:6]}.{doc[6:9]}-**"
+    if len(doc) == 14:
+        return f"{doc[:2]}.{doc[2:5]}.{doc[5:8]}/{doc[8:12]}-{doc[12:]}"
+    return ""
 
 
 # ------------------------------------------------------------------ configuracao
@@ -99,12 +134,20 @@ def validade_certificado() -> datetime:
 
 @dataclass
 class Tomador:
-    cpf: str
+    doc: str   # CPF (11 digitos) ou CNPJ (14)
     nome: str
 
     def __post_init__(self):
-        if not CPF_RE.match(self.cpf or ""):
-            raise ValueError("CPF do tomador invalido (precisa de 11 digitos)")
+        doc = documento_valido(self.doc)
+        if not doc:
+            raise ValueError("CPF/CNPJ do tomador invalido (digitos ou digito verificador errados)")
+        if not (self.nome or "").strip():
+            raise ValueError("Nome do tomador vazio")
+        self.doc = doc
+
+    @property
+    def tag(self) -> str:
+        return "CPF" if len(self.doc) == 11 else "CNPJ"
 
 
 def id_dps(cfg: dict, serie: int, numero: int) -> str:
@@ -135,7 +178,8 @@ def montar_dps(cfg: dict, amb: str, serie: int, numero: int, valor: Decimal, tom
               f"<regApTribSN>{e(cfg['reg_ap_trib_sn'])}</regApTribSN>"
               f"<regEspTrib>{e(cfg['reg_esp_trib'])}</regEspTrib></regTrib>")
 
-    toma = f"<toma><CPF>{tomador.cpf}</CPF><xNome>{e(tomador.nome)[:300]}</xNome></toma>" if tomador else ""
+    toma = (f"<toma><{tomador.tag}>{tomador.doc}</{tomador.tag}><xNome>{e(tomador.nome.strip())[:300]}</xNome></toma>"
+            if tomador else "")
     desc = f"<xDescServ>{e(cfg['descricao_servico'])}</xDescServ>"
     nbs = f"<cNBS>{e(cfg['codigo_nbs'])}</cNBS>" if cfg.get("codigo_nbs") else ""
     cserv = (f"<cTribNac>{e(cfg['codigo_tributacao_nacional'])}</cTribNac>"
@@ -289,9 +333,13 @@ def emitir_pagamento(client, pagamento_id: str) -> Resultado:
 
     tomador = None
     if pag["NotaFiscal"] == "COM_CPF":
-        if not CPF_RE.match(pag["CPF"] or ""):
-            return Resultado("REJEITADA", erros=["NF com CPF, mas o cliente nao tem CPF valido no cadastro do Simples Vet"])
-        tomador = Tomador(pag["CPF"], pag["Nome"] or "")
+        # Doc/Nome ja vem resolvidos por repo.dados_para_nfse: o do pagamento (outra pessoa) ou o do cadastro
+        if not documento_valido(pag["Doc"]):
+            return Resultado("REJEITADA", erros=[
+                "NF em nome de outra pessoa com CPF/CNPJ invalido" if pag["OutroTomador"] else
+                "NF com CPF, mas o cliente nao tem CPF valido no cadastro do Simples Vet "
+                "(cadastre lá ou use “Trocar tomador”)"])
+        tomador = Tomador(pag["Doc"], pag["Nome"] or "")
 
     serie = int(cfg.get("serie", 1))
     numero = repo.proximo_numero_dps(client, amb, serie)

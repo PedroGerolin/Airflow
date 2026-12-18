@@ -20,6 +20,7 @@ docker compose run --rm cobranca python tests/test_app.py    # tela sem navegado
 ```
 ```bash
 docker compose run --rm cobranca python tests/test_nfse.py   # NFS-e: offline (cert de mentira) + 1 nota na produção restrita
+docker compose run --rm cobranca python tests/test_danfse.py # DANFSe: offline, nota fictícia
 ```
 Os testes de integração criam dados de mentira (cliente `-1`, mês `1999-01`) e apagam no fim; os que
 precisam de um ciclo real só rodam se ainda **não** houver ciclo iniciado.
@@ -47,6 +48,13 @@ precisam de um ciclo real só rodam se ainda **não** houver ciclo iniciado.
   Cada tentativa vai para `nfse_emissoes` antes do envio (número da DPS nunca repete; resposta perdida → "Verificar").
   **Padrão: ambiente de TESTE** (`NFSE_AMBIENTE=restrita`, sem valor fiscal); nota real só com `NFSE_AMBIENTE=producao`.
   Pré-requisitos em `credential/` e variáveis: `gcp_setup/README.md`, seção 7.
+  **Subir/recriar o app com `scripts/subir_cobranca.ps1`**, que lê as variáveis do registro do Windows.
+- **DANFSe** (`danfse.py`, desde 07/12/2026): PDF gerado pelo próprio app a partir do XML, no modelo da NT 008/2026
+  (a API de PDF do governo foi suspensa). Selecionar notas emitidas → "📄 Baixar DANFSe" (PDF ou ZIP). Em produção,
+  o PDF também é gravado sozinho na pasta de `NFSE_PASTA_DANFSE` como `Cliente_Paciente_AAAAMMDD.pdf` (nunca sobrescreve).
+- **NF em nome de outra pessoa/empresa** (CPF ou CNPJ, desde 07/12/2026): no registro do pagamento (Conciliação, "NF em nome
+  de outra pessoa") ou depois, em Notas fiscais → "✏️ Trocar tomador". Pode virar o **tomador padrão** do cliente. Só NF
+  ainda não emitida; CPF aparece mascarado.
 - Versão do Streamlit **fixada** em `requirements.txt` (a API de tabelas com seleção muda entre versões).
 
 ## Fluxo de envio (WhatsApp Web por link, custo zero)
@@ -54,4 +62,9 @@ precisam de um ciclo real só rodam se ainda **não** houver ciclo iniciado.
 2. O painel mostra, por cliente, o texto pronto e **Abrir WhatsApp Web** (`web.whatsapp.com/send`, abre no navegador com a conta logada); envie lá e volte para **Marcar como enviado** (só esse botão
    registra em `envios`; **Desfazer** corrige um engano).
 3. Cliente em "não cobrar" ou incobrável fica de fora; sem telefone válido não dá para marcar. Filtro **Cobrados há ≥ N dias** para os lembretes.
-Marcadores: `{nome_contato} {nome_cliente} {animais} {mes} {lista_sessoes} {total}`. Modelos editáveis na aba **Mensagens** (com prévia).
+Marcadores: `{nome_contato} {nome_cliente} {animais} {do_pet} {o_pet} {mes} {lista_sessoes} {total}`. Modelos editáveis na aba **Mensagens** (com prévia).
+
+## Outras mensagens (não é cobrança)
+Mensagem do tipo **Outra** (aba Mensagens), ex.: pedido de autorização de imagem. Não aparece na Fila: o envio lá contaria
+como cobrança. Aba **Outras mensagens**: qualquer cliente com pet vivo, devendo ou não; filtros (último atendimento, Ranking
+ABC, já autorizou, já recebeu) → selecionar → Preparar → mesmo painel. Envios em `envios_avulsos`.

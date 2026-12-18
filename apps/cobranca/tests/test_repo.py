@@ -153,6 +153,7 @@ def _limpar(c):
     repo._q(c, f"DELETE FROM {repo.T_ENVIOS} WHERE CodigoCliente = @k", k=("INT64", SENTINELA))
     repo._q(c, f"DELETE FROM {repo.T_HISTORICO} WHERE CodigoCliente = @k", k=("INT64", SENTINELA))
     repo._q(c, f"DELETE FROM {repo.T_CONCILIACAO} WHERE CodigoCliente = @k", k=("INT64", SENTINELA))
+    repo._q(c, f"DELETE FROM {repo.T_ENVIOS_AVULSOS} WHERE CodigoCliente = @k", k=("INT64", SENTINELA))
 
 
 def test_ciclo_idempotente():
@@ -332,6 +333,65 @@ def test_nf_por_pagamento():
         _limpar(c)
 
 
+def test_tomador_alternativo():
+    """NF em nome de outra pessoa: digitado no pagamento, padrao do contato (copiado no SQL), troca depois do registro,
+    volta ao cadastro, e dados_para_nfse resolve quem vai na nota. O documento so aparece mascarado nas listas."""
+    c = _cliente()
+    cpf, cnpj = "52998224725", "11222333000181"  # numeros de exemplo com digitos validos
+    try:
+        for doc, nome in (("52998224724", "X"), (cpf, ""), ("", "So o nome")):
+            try:
+                repo.registrar_pagamento(c, date(2026, 12, 7), 10, "x", "PIX", SENTINELA, nota_fiscal="COM_CPF",
+                                         tomador_doc=doc, tomador_nome=nome)
+            except ValueError:
+                continue
+            raise AssertionError(f"aceitou tomador {doc!r}/{nome!r}")
+        try:
+            repo.registrar_pagamento(c, date(2026, 12, 7), 10, "x", "PIX", SENTINELA, nota_fiscal="SEM_CPF",
+                                     tomador_doc=cpf, tomador_nome="Fulana")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("tomador exige NF com CPF")
+
+        digitado = repo.registrar_pagamento(c, date(2026, 12, 7), 100, "x", "PIX", SENTINELA, nota_fiscal="COM_CPF",
+                                            tomador_doc="529.982.247-25", tomador_nome=" Fulana Pagadora ")
+        d = repo.dados_para_nfse(c, digitado)
+        assert d["OutroTomador"] and d["Doc"] == cpf and d["Nome"] == "Fulana Pagadora"
+        r = repo.notas_fiscais(c).set_index("PagamentoId").loc[digitado]
+        assert r["TomadorNome"] == "Fulana Pagadora" and r["TomadorDocMascarado"] == "***.982.247-**"
+        assert bool(r["TemCPF"]), "com tomador, nao avisa 'sem CPF no cadastro'"
+        lista = repo.pagamentos_conciliacao(c, so_pendentes=False)
+        assert "TomadorDoc" not in lista.columns, "o documento inteiro nao chega a tela"
+
+        repo.salvar_contato(c, SENTINELA, "Teste", None, None, False)  # cliente de mentira: sem cadastro para copiar
+        repo.definir_tomador_padrao(c, SENTINELA, cnpj, "EMPRESA PAGADORA LTDA")
+        busca = repo.clientes_com_animais(c)  # SENTINELA nao esta no cadastro: confere direto no contato
+        assert "TomadorPadraoDocMascarado" in busca.columns
+        do_padrao = repo.registrar_pagamento(c, date(2026, 12, 7), 50, "x", "PIX", SENTINELA, nota_fiscal="COM_CPF",
+                                             usar_tomador_padrao=True)
+        d = repo.dados_para_nfse(c, do_padrao)
+        assert d["Doc"] == cnpj and d["Nome"] == "EMPRESA PAGADORA LTDA", "padrao copiado no INSERT"
+        sem_nf = repo.registrar_pagamento(c, date(2026, 12, 7), 50, "x", "PIX", SENTINELA, usar_tomador_padrao=True)
+        assert not repo.dados_para_nfse(c, sem_nf)["OutroTomador"], "sem NF, o padrao nao e copiado"
+
+        assert repo.definir_tomador_pagamento(c, sem_nf, cpf, "Fulana") == 1
+        d = repo.dados_para_nfse(c, sem_nf)
+        assert d["Doc"] == cpf and d["NotaFiscal"] == "COM_CPF", "trocar o tomador ja pede NF com CPF"
+        assert repo.definir_tomador_pagamento(c, sem_nf, None, None) == 1
+        d = repo.dados_para_nfse(c, sem_nf)
+        assert not d["OutroTomador"] and d["Doc"] is None, "voltou ao cadastro (cliente de mentira: sem CPF)"
+
+        repo.marcar_nf_emitida(c, digitado, True)
+        assert repo.definir_tomador_pagamento(c, digitado, cnpj, "Outra") == 0, "NF emitida nao muda o tomador"
+        repo.definir_tomador_padrao(c, SENTINELA, None, None)
+        padrao = repo._q(c, f"SELECT TomadorPadraoDoc FROM {repo.T_CONTATOS} WHERE CodigoCliente = @k",
+                         k=("INT64", SENTINELA)).to_dataframe()
+        assert padrao["TomadorPadraoDoc"].isna().all(), "padrao apagado"
+    finally:
+        _limpar(c)
+
+
 def test_clientes_com_animais_busca():
     """So leitura: a lista para a busca manual de cliente na conciliacao tem 1 linha por cliente, com a NF
     padrao (so COM_CPF/SEM_CPF/vazio) e se ja tem contato."""
@@ -363,6 +423,70 @@ def test_envios_registrar_e_desfazer():
         _limpar(c)
 
 
+def test_pets_com_artigo_pelo_sexo():
+    assert repo.pets_com_artigo([("Thor", "Macho")], True) == "do Thor"
+    assert repo.pets_com_artigo([("Mel", "Fêmea")], True) == "da Mel"
+    assert repo.pets_com_artigo([("Mel", "Fêmea"), ("Thor", "Macho")], True) == "da Mel e do Thor"
+    assert repo.pets_com_artigo([("Rex", ""), ("Mel", "Fêmea")], True) == "de Rex e da Mel", "sem sexo: 'de'"
+    assert repo.pets_com_artigo([("A", "Macho"), ("B", "Fêmea"), ("C", None)], False) == "o A, a B e C"
+    assert repo.pets_com_artigo([("Rex", "Indeterminado")], False) == "Rex"
+    assert repo.pets_com_artigo([], True) == ""
+
+
+def test_marcadores_de_pet_na_cobranca_e_nas_outras():
+    sessoes = pd.DataFrame([(date(2026, 8, 5), "Thor", "Fisio", 100, False, "Macho"),
+                            (date(2026, 8, 6), "Thor", "Fisio", 100, False, "Macho"),
+                            (date(2026, 8, 7), "Mel", "Fisio", 100, False, "Fêmea")],
+                           columns=["DataSessao", "NomeAnimal", "ProdutoServico", "Valor", "Parcial", "Sexo"])
+    linha = {"NomeContato": "Maria", "NomeCliente": "Maria S", "MesCiclo": date(2026, 8, 1), "TotalEmAberto": 300}
+    ctx = repo.montar_contexto(linha, sessoes)
+    assert ctx["animais"] == "Mel e Thor" and ctx["do_pet"] == "da Mel e do Thor" and ctx["o_pet"] == "a Mel e o Thor"
+    sem_sexo = repo.montar_contexto(linha, sessoes.drop(columns="Sexo"))
+    assert sem_sexo["do_pet"] == "de Mel e de Thor", "sem a coluna Sexo nao quebra"
+    av = repo.contexto_avulso("Ana", "Ana B", [("Thor", "Macho")])
+    texto = repo.renderizar_mensagem("Oi {nome_contato}, fotos {do_pet}; total {total}", av)
+    assert texto == "Oi Ana, fotos do Thor; total {total}", "na mensagem avulsa {total} fica escrito (sem valor)"
+
+
+def test_envio_avulso_nao_conta_como_cobranca():
+    c = _cliente()
+    try:
+        antes = repo._q(c, f"SELECT COUNT(*) n FROM {repo.T_ENVIOS} WHERE CodigoCliente = @k",
+                        k=("INT64", SENTINELA)).to_dataframe()["n"][0]
+        repo.registrar_envio_avulso(c, SENTINELA, "Msg teste", "Teste", "5511999999999", "texto 1")
+        repo.registrar_envio_avulso(c, SENTINELA, "Msg teste", "Teste", "5511999999999", "texto 2")
+        depois = repo._q(c, f"SELECT COUNT(*) n FROM {repo.T_ENVIOS} WHERE CodigoCliente = @k",
+                         k=("INT64", SENTINELA)).to_dataframe()["n"][0]
+        assert antes == depois, "envio avulso nunca vai para envios (a tabela da cobranca)"
+        df = repo.envios_avulsos_df(c)
+        assert (df["CodigoCliente"] == SENTINELA).sum() == 2
+        assert repo.desfazer_ultimo_envio_avulso(c, SENTINELA, "Msg teste") == 1
+        df = repo.envios_avulsos_df(c)
+        restou = df[df["CodigoCliente"] == SENTINELA]
+        assert restou["TextoEnviado"].tolist() == ["texto 1"], "desfazer apaga so o mais recente"
+        assert repo.desfazer_ultimo_envio_avulso(c, SENTINELA, "Outra msg") == 0
+    finally:
+        _limpar(c)
+
+
+def test_clientes_para_avulsas():
+    """So leitura no cadastro real: todo mundo tem pet vivo, telefone ou None, e nenhum incobravel."""
+    c = _cliente()
+    df = repo.clientes_para_avulsas(c, "mensagem que nao existe")
+    assert not df.empty and df["CodigoCliente"].is_unique
+    assert df["UltimoEnvioMensagem"].isna().all()
+    assert all(len(p) > 0 for p in df["Pets"]), "so cliente com pet vivo"
+    mortos = repo._q(c, f"""SELECT CAST(Cliente_Codigo AS INT64) AS k, Nome FROM {repo.T_ANIMALS}
+                            WHERE VivoMorto <> 'Vivo'""").to_dataframe()
+    vivos = repo._q(c, f"""SELECT CAST(Cliente_Codigo AS INT64) AS k, Nome FROM {repo.T_ANIMALS}
+                           WHERE VivoMorto = 'Vivo'""").to_dataframe()
+    so_mortos = set(map(tuple, mortos.values)) - set(map(tuple, vivos.values))
+    nos_pets = {(int(r["CodigoCliente"]), p["Nome"]) for _, r in df.iterrows() for p in r["Pets"]}
+    assert not (so_mortos & nos_pets), "pet falecido nunca entra"
+    inc = repo._q(c, f"SELECT CodigoCliente FROM {repo.T_CONTATOS} WHERE Situacao = 'INCOBRAVEL'").to_dataframe()
+    assert not set(inc["CodigoCliente"]) & set(df["CodigoCliente"]), "incobravel fica de fora"
+
+
 def test_mensagens_crud_e_uma_inicial_so():
     c = _cliente()
     tabela = f"`{repo.PROJECT}.FisioVet_App.mensagens_teste`"   # copia descartavel: nunca mexe nos modelos reais
@@ -380,6 +504,15 @@ def test_mensagens_crud_e_uma_inicial_so():
         assert df[df["Nome"] == "B"].iloc[0]["Texto"] == "texto B novo"
         repo.salvar_mensagem(c, "A", "texto A", ativo=False, tabela=tabela)
         assert bool(repo.mensagens_df(c, tabela).set_index("Nome").loc["A", "Ativo"]) is False
+        repo.salvar_mensagem(c, "D", "texto D", tabela=tabela, tipo="OUTRA")
+        df = repo.mensagens_df(c, tabela).set_index("Nome")
+        assert df.loc["D", "Tipo"] == "OUTRA" and df.loc["A", "Tipo"] == "COBRANCA"
+        try:
+            repo.salvar_mensagem(c, "D", "texto D", eh_inicial=True, tabela=tabela, tipo="OUTRA")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("mensagem do tipo OUTRA nao pode ser a inicial")
         for nome, texto in (("", "x"), ("   ", "x"), ("C", ""), ("C", "   "), ("x" * 61, "x")):
             try:
                 repo.salvar_mensagem(c, nome, texto, tabela=tabela)

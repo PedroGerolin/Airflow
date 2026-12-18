@@ -181,3 +181,15 @@ Fora do GCP (tudo em `credential/`, gitignorado, montado só-leitura no containe
 O ambiente vem de `NFSE_AMBIENTE` (variável do Windows): **padrão `restrita`** (testes do governo, sem valor fiscal);
 nota de verdade só com `producao`. Os números 1–5 da série 1 da produção restrita foram gastos no protótipo manual e
 estão registrados na tabela (linha `teste-prototipo-2026-12-06`), para o app não repeti-los.
+
+`11_danfse_arquivo.sql` (07/12/2026): coluna `DanfseArquivo` (nome do PDF que o app gravou na pasta de NFS-e). A pasta
+vem da variável de usuário do Windows `NFSE_PASTA_DANFSE` (ex.: `[System.Environment]::SetEnvironmentVariable(
+"NFSE_PASTA_DANFSE", "C:\...\NFS-e", "User")`), lida por `scripts/subir_cobranca.ps1`.
+
+`12_tomador_alternativo.sql` (07/12/2026): NF em nome de outra pessoa/empresa. `conciliacao_pagamentos.TomadorDoc`/
+`TomadorNome` (o que vale na emissão; NULL = nome/CPF do cadastro) e `contatos.TomadorPadraoDoc`/`TomadorPadraoNome`
+(padrão do cliente, só pré-preenche). Documento só com dígitos: 11 = CPF, 14 = CNPJ.
+
+`13_outras_mensagens.sql` (07/12/2026): mensagens que não são cobrança. `mensagens.Tipo` (`COBRANCA`/NULL ou `OUTRA`),
+tabela `envios_avulsos` (envios delas, fora da fila e do histórico do ciclo; entrou em `backup.TABELAS`) e a mensagem
+`Autorização de imagem` marcada como `OUTRA`.

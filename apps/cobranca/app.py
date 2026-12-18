@@ -3,9 +3,15 @@
 Toda a logica de dados esta em repo.py; aqui fica so a tela. Desenho e regras de negocio: ROADMAP.md
 (secao "Cobranca por WhatsApp"), nas anotacoes do usuario. Roda so em localhost (ver docker-compose.yaml).
 """
+import io
+import os
+import zipfile
+from pathlib import Path
+
 import pandas as pd
 import streamlit as st
 
+import danfse
 import nfse
 import repo
 
@@ -72,6 +78,11 @@ def _notas_fiscais(_c):
 @st.cache_data(ttl=30, show_spinner=False)
 def _emissoes_nfse(_c, ambiente):
     return repo.emissoes_nfse(_c, ambiente)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _clientes_avulsas(_c, mensagem):
+    return repo.clientes_para_avulsas(_c, mensagem)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -177,7 +188,7 @@ def aba_fila(c, ciclo):
         st.success("Ninguém deve nada até o fim do ciclo atual. 🎉")
         return
 
-    painel_envio(c)
+    painel_envio(c, avulsa=False)
 
     st.caption(f"Vendas carregadas até {fila['DadosAteData'].iloc[0]:%d/%m/%Y}. "
                "Uma baixa dada agora no sistema só aparece aqui depois da próxima atualização diária.")
@@ -272,9 +283,10 @@ def secao_envio(c, ciclo, sel, codigos):
     st.divider()
     st.subheader("Enviar mensagem")
     ativas = _mensagens(c)
-    ativas = ativas[ativas["Ativo"]]
+    # so mensagens de COBRANCA: um envio aqui conta como cobranca na fila (as do tipo "Outra" ficam na aba propria)
+    ativas = ativas[ativas["Ativo"] & (ativas["Tipo"] != "OUTRA")]
     if ativas.empty:
-        st.warning("Nenhuma mensagem ativa. Crie ou ative uma na aba Mensagens.")
+        st.warning("Nenhuma mensagem de cobrança ativa. Crie ou ative uma na aba Mensagens.")
         return
     nomes = ativas["Nome"].tolist()
     iniciais = ativas[ativas["EhInicial"]]["Nome"].tolist()
@@ -289,9 +301,11 @@ def secao_envio(c, ciclo, sel, codigos):
         st.rerun()
 
 
-def painel_envio(c):
+def painel_envio(c, avulsa: bool):
+    """Painel de envio (link do WhatsApp Web + "Marcar como enviado"). avulsa=True: mensagens que NAO sao cobranca
+    (aba Outras mensagens), gravadas em envios_avulsos; False: cobranca da Fila, gravadas em envios."""
     prep = st.session_state.get("preparados")
-    if not prep:
+    if not prep or bool(prep.get("avulsa")) != avulsa:
         return
     enviados = st.session_state.setdefault("enviados", set())
     with st.container(border=True):
@@ -310,9 +324,10 @@ def painel_envio(c):
             cod = item["codigo"]
             with st.container(border=True):
                 fone = repo.formatar_telefone(item["telefone"]) or "sem telefone válido"
-                st.markdown(f"**{item['cliente']}** · {item['animais']} · {item['contato']} · {fone} · {repo.brl(item['total'])}")
+                valor = "" if avulsa else f" · {repo.brl(item['total'])}"
+                st.markdown(f"**{item['cliente']}** · {item['animais']} · {item['contato']} · {fone}{valor}")
                 if item["ja_recebeu"]:
-                    st.warning("Este cliente já recebeu esta mensagem neste ciclo.")
+                    st.warning("Este cliente já recebeu esta mensagem" + (" antes." if avulsa else " neste ciclo."))
                 st.code(item["texto"], language=None)
                 b1, b2, b3 = st.columns([1, 1, 2])
                 if item["url"]:
@@ -324,12 +339,19 @@ def painel_envio(c):
                 if cod in enviados:
                     b2.success("Enviado ✔")
                     if b3.button("Desfazer", key=f"des_{cod}"):
-                        repo.desfazer_ultimo_envio(c, cod, prep["ciclo"])
+                        if avulsa:
+                            repo.desfazer_ultimo_envio_avulso(c, cod, prep["mensagem"])
+                        else:
+                            repo.desfazer_ultimo_envio(c, cod, prep["ciclo"])
                         enviados.discard(cod)
                         recarregar()
                 elif b2.button("Marcar como enviado", key=f"env_{cod}", disabled=not item["url"]):
-                    repo.registrar_envio(c, cod, prep["ciclo"], prep["mensagem"], item["contato"],
-                                         item["telefone"], item["total"], item["texto"])
+                    if avulsa:
+                        repo.registrar_envio_avulso(c, cod, prep["mensagem"], item["contato"], item["telefone"],
+                                                    item["texto"])
+                    else:
+                        repo.registrar_envio(c, cod, prep["ciclo"], prep["mensagem"], item["contato"],
+                                             item["telefone"], item["total"], item["texto"])
                     enviados.add(cod)
                     recarregar()
 
@@ -346,7 +368,9 @@ def detalhe_cliente(c, linha):
         s["Parcial"] = s["Parcial"].map(lambda p: "sim" if p else "")
         s["Valor"] = s["Valor"].map(repo.brl)
         s["DataSessao"] = s["DataSessao"].map(lambda d: f"{d:%d/%m/%Y}")
-        s.columns = ["Data", "Animal", "Serviço", "Valor", "Baixa parcial"]
+        # pelo NOME, nao pela posicao: a consulta ganhou a coluna Sexo (07/12/2026) e o renomear por posicao quebrou
+        s = s[["DataSessao", "NomeAnimal", "ProdutoServico", "Valor", "Parcial"]].rename(columns={
+            "DataSessao": "Data", "NomeAnimal": "Animal", "ProdutoServico": "Serviço", "Parcial": "Baixa parcial"})
         st.dataframe(s, hide_index=True, use_container_width=True)
         if linha["OrigemContato"] == "CADASTRO":
             st.caption("O contato abaixo ainda vem do cadastro do sistema. Salve para gravá-lo no app.")
@@ -456,7 +480,9 @@ def aba_contatos(c):
 DESCRICAO_MARCADORES = {
     "nome_contato": "como chamar a pessoa (aba Contatos), ex.: Maria",
     "nome_cliente": "nome do tutor no cadastro",
-    "animais": "animais com sessão em aberto, ex.: Mel e Thor",
+    "animais": "pets, ex.: Mel e Thor (na cobrança: os com sessão em aberto; nas outras mensagens: todos os vivos)",
+    "do_pet": "os mesmos pets com “do/da” pelo sexo do cadastro, ex.: do Thor e da Mel (sem sexo: de Rex)",
+    "o_pet": "os mesmos pets com “o/a”, ex.: o Thor e a Mel (sem sexo: Rex)",
     "mes": "mês do ciclo, ex.: agosto de 2026",
     "lista_sessoes": "uma linha por sessão (agrupada por mês, com subtotal, se houver mais de um mês)",
     "total": "valor total em aberto, ex.: R$ 1.234,50",
@@ -473,8 +499,9 @@ def exemplo_previa(c, ciclo):
     mes = repo.mes_sugerido()
     linha = {"NomeContato": "Maria", "NomeCliente": "Maria da Silva", "MesCiclo": mes, "TotalEmAberto": 270}
     sessoes = pd.DataFrame(
-        [(mes.replace(day=5), "Thor", "Fisioterapia", 120, False), (mes.replace(day=12), "Mel", "Acupuntura", 150, False)],
-        columns=["DataSessao", "NomeAnimal", "ProdutoServico", "Valor", "Parcial"])
+        [(mes.replace(day=5), "Thor", "Fisioterapia", 120, False, "Macho"),
+         (mes.replace(day=12), "Mel", "Acupuntura", 150, False, "Fêmea")],
+        columns=["DataSessao", "NomeAnimal", "ProdutoServico", "Valor", "Parcial", "Sexo"])
     return linha, sessoes
 
 
@@ -496,30 +523,138 @@ def aba_mensagens(c, ciclo):
                               "Para trocar, crie outra mensagem e desative esta.")
     texto = st.text_area("Texto", value="" if atual is None else atual["Texto"], height=300, key=f"m_texto_{escolha}",
                          help="Use *texto* para negrito no WhatsApp. Aperte Ctrl+Enter (ou clique fora) para atualizar a prévia.")
+    tipos = list(repo.TIPOS_MENSAGEM)
+    tipo = st.radio("Tipo", tipos, index=tipos.index(atual["Tipo"]) if atual is not None else 0, horizontal=True,
+                    format_func=repo.TIPOS_MENSAGEM.get, key=f"m_tipo_{escolha}",
+                    help="Cobrança: aparece na Fila e o envio conta como cobrança do ciclo. Outra (ex.: pedido de "
+                         "autorização de imagem): só na aba Outras mensagens, para qualquer cliente, devendo ou não; "
+                         "o envio NÃO conta como cobrança.")
     col1, col2 = st.columns(2)
     ativa = col1.checkbox("Ativa (aparece na hora de enviar)", value=True if atual is None else bool(atual["Ativo"]),
                           key=f"m_ativa_{escolha}")
     inicial = col2.checkbox("É a mensagem inicial (padrão para quem ainda não foi cobrado)",
-                            value=False if atual is None else bool(atual["EhInicial"]), key=f"m_ini_{escolha}")
+                            value=False if atual is None else bool(atual["EhInicial"]), key=f"m_ini_{escolha}",
+                            disabled=tipo == "OUTRA")
 
     desconhecidos = repo.marcadores_desconhecidos(texto)
     if desconhecidos:
         st.warning("Marcador(es) que o app não conhece: " + ", ".join(f"`{{{m}}}`" for m in desconhecidos)
                    + ". Eles ficariam escritos assim na mensagem. Confira a digitação.")
+    so_cobranca = [m for m in repo.MARCADORES_SO_COBRANCA if f"{{{m}}}" in (texto or "")]
+    if tipo == "OUTRA" and so_cobranca:
+        st.warning("Numa mensagem que não é cobrança não há valor nem sessões: " + ", ".join(f"`{{{m}}}`" for m in so_cobranca)
+                   + " ficariam escritos assim.")
 
-    linha, sessoes = exemplo_previa(c, ciclo)
     st.markdown("**Prévia**")
-    st.code(repo.renderizar_mensagem(texto, repo.montar_contexto(linha, sessoes)), language=None)
-    st.caption("Prévia com o primeiro cliente da fila (ou um exemplo inventado, se a fila estiver vazia).")
+    if tipo == "OUTRA":
+        st.code(repo.renderizar_mensagem(texto, repo.contexto_avulso(
+            "Maria", "Maria da Silva", [("Thor", "Macho"), ("Mel", "Fêmea")])), language=None)
+        st.caption("Prévia com um exemplo inventado (Maria, tutora do Thor e da Mel).")
+    else:
+        linha, sessoes = exemplo_previa(c, ciclo)
+        st.code(repo.renderizar_mensagem(texto, repo.montar_contexto(linha, sessoes)), language=None)
+        st.caption("Prévia com o primeiro cliente da fila (ou um exemplo inventado, se a fila estiver vazia).")
 
     if st.button("Salvar mensagem", type="primary"):
         try:
-            repo.salvar_mensagem(c, nome if atual is None else atual["Nome"], texto, ativa, inicial)
+            repo.salvar_mensagem(c, nome if atual is None else atual["Nome"], texto, ativa,
+                                 inicial and tipo != "OUTRA", tipo=tipo)
         except ValueError as erro:
             st.error(str(erro))
         else:
             avisar(f"Mensagem “{(nome if atual is None else atual['Nome']).strip()}” salva.")
             recarregar()
+
+
+# ---------------------------------------------------------------- aba: outras mensagens
+
+def _pets(valor) -> list[tuple[str, str | None]]:
+    """Coluna Pets (ARRAY<STRUCT<Nome, Sexo>> do BigQuery) -> [(nome, sexo)]."""
+    if valor is None or isinstance(valor, float):  # float = NaN (sem pets)
+        return []
+    return [(p["Nome"], p["Sexo"]) for p in valor]
+
+
+def aba_outras_mensagens(c, ciclo):
+    st.caption("Mensagens que **não são cobrança** (ex.: pedido de autorização de uso de imagem), para qualquer "
+               "cliente com pet vivo, **devendo ou não**. O envio fica registrado à parte: não conta como cobrança "
+               "na Fila nem no histórico do ciclo. Pets falecidos nunca entram na mensagem.")
+    painel_envio(c, avulsa=True)
+
+    msgs = _mensagens(c)
+    msgs = msgs[msgs["Ativo"] & (msgs["Tipo"] == "OUTRA")]
+    if msgs.empty:
+        st.info("Nenhuma mensagem do tipo “Outra” ativa. Na aba Mensagens, crie uma e escolha o tipo "
+                "“Outra (não é cobrança)”.")
+        return
+    nome_msg = st.selectbox("Mensagem", msgs["Nome"].tolist(), key="av_msg")
+    clientes = _clientes_avulsas(c, nome_msg)
+
+    f1, f2, f3, f4 = st.columns(4)
+    meses = int(f1.number_input("Atendidos nos últimos N meses", min_value=0, value=6, step=1, key="av_meses",
+                                help="0 = todos os clientes com pet vivo, mesmo quem não vem há muito tempo."))
+    rankings = f2.multiselect("Ranking ABC", ["A", "B", "C", "sem ranking"], key="av_rank",
+                              help="Vazio = todos. O plano de marketing começa pelos A.")
+    sem_autorizacao = f3.toggle("Só quem ainda não autorizou imagem", value=True, key="av_sem_aut",
+                                help="Lê a tag AUTORIZA-IMAGEM do cadastro do Simples Vet.")
+    nao_receberam = f4.toggle("Só quem ainda não recebeu esta mensagem", value=True, key="av_nao_rec")
+    busca = st.text_input("Buscar cliente ou pet", key="av_busca")
+
+    v = clientes
+    if meses > 0:
+        corte = repo.hoje() - pd.DateOffset(months=meses)
+        v = v[v["UltimoAtendimento"].notna() & (pd.to_datetime(v["UltimoAtendimento"]) >= corte)]
+    if rankings:
+        v = v[v["RankingABC"].fillna("sem ranking").isin(rankings)]
+    if sem_autorizacao:
+        v = v[~v["AutorizouImagem"]]
+    if nao_receberam:
+        v = v[v["UltimoEnvioMensagem"].isna()]
+    pets_txt = v["Pets"].map(lambda p: repo.juntar_lista(sorted({n for n, _ in _pets(p)})))
+    if busca.strip():
+        alvo = busca.strip().lower()
+        manter = v["NomeCliente"].str.lower().str.contains(alvo, regex=False) | pets_txt.str.lower().str.contains(alvo, regex=False)
+        v, pets_txt = v[manter], pets_txt[manter]
+    v, pets_txt = v.reset_index(drop=True), pets_txt.reset_index(drop=True)
+    if v.empty:
+        st.info("Nenhum cliente com esses filtros.")
+        return
+
+    tabela = pd.DataFrame({
+        "Cliente": v["NomeCliente"], "Pets": pets_txt, "Como chamar": v["NomeContato"],
+        "WhatsApp": v["TelefoneWhatsapp"].map(repo.formatar_telefone),
+        "Ranking": v["RankingABC"].fillna(""),
+        "Último atendimento": v["UltimoAtendimento"].map(lambda d: f"{d:%d/%m/%Y}" if pd.notna(d) else ""),
+        "Autorizou imagem": v["AutorizouImagem"].map(lambda b: "sim" if b else ""),
+        "Recebeu esta mensagem": v["UltimoEnvioMensagem"].map(fmt_dt),
+    })
+    st.caption(f"{len(v)} cliente(s)")
+    evento = st.dataframe(tabela, hide_index=True, use_container_width=True, on_select="rerun",
+                          selection_mode="multi-row", key=f"av_tab_{nome_msg}_{meses}_{rankings}_{sem_autorizacao}_{nao_receberam}_{busca}")
+    linhas = evento.selection.rows
+    if not linhas:
+        st.caption("Selecione os clientes que vão receber a mensagem.")
+        return
+    sel = v.iloc[linhas]
+    if st.button(f"Preparar “{nome_msg}” para {len(sel)} cliente(s)", type="primary", key="av_preparar"):
+        texto_msg = msgs[msgs["Nome"] == nome_msg].iloc[0]["Texto"]
+        itens = []
+        for _, r in sel.iterrows():
+            pets = _pets(r["Pets"])
+            contexto = repo.contexto_avulso(r["NomeContato"], r["NomeCliente"], pets)
+            texto = repo.renderizar_mensagem(texto_msg, contexto)
+            try:
+                telefone = repo.normalizar_telefone(r["TelefoneWhatsapp"])
+            except ValueError:
+                telefone = None
+            url, no_link = repo.link_whatsapp(telefone, texto) if telefone else (None, False)
+            itens.append({"codigo": int(r["CodigoCliente"]), "cliente": r["NomeCliente"], "animais": contexto["animais"],
+                          "contato": r["NomeContato"], "telefone": telefone, "texto": texto, "url": url,
+                          "texto_no_link": no_link, "total": 0.0, "ja_recebeu": pd.notna(r["UltimoEnvioMensagem"])})
+        st.session_state["preparados"] = {"mensagem": nome_msg, "ciclo": None, "itens": itens, "ignorados": 0,
+                                          "avulsa": True}
+        st.session_state["enviados"] = set()
+        st.rerun()
 
 
 # ---------------------------------------------------------------- aba: historico
@@ -553,6 +688,15 @@ def situacao_nfse(linha) -> str:
     return "⏳ verificar"  # PENDENTE / INCERTA
 
 
+def em_nome_de(linha) -> str:
+    """'' = NF no nome/CPF do cadastro; senao o tomador alternativo do pagamento (CPF mascarado)."""
+    nome = linha.get("TomadorNome")
+    if not isinstance(nome, str) or not nome:
+        return ""
+    doc = linha.get("TomadorDocMascarado")
+    return f"{nome} · {doc}" if isinstance(doc, str) and doc else nome
+
+
 def montar_tabela_nf(nf: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({
         "Data do pagamento": nf["Data"].map(lambda d: f"{d:%d/%m/%Y}"),
@@ -561,12 +705,63 @@ def montar_tabela_nf(nf: pd.DataFrame) -> pd.DataFrame:
         "Valor": nf["Valor"].map(repo.brl),
         "Forma": nf["FormaPagamento"],
         "NF": nf["NotaFiscal"].map(tipo_nf),
+        "NF em nome de": nf.apply(em_nome_de, axis=1),
         "Status NF": nf["NFEmitidaEm"].map(status_nf),
         "Avisos": nf.apply(lambda r: "sem CPF no cadastro" if r["NotaFiscal"] == "COM_CPF" and not r["TemCPF"] else "",
                            axis=1),
         "Observação": nf["Observacao"].fillna(""),
         "NFS-e pelo app": nf.apply(situacao_nfse, axis=1) if "Status" in nf else "",
     })
+
+
+PASTA_DANFSE = Path("/danfse")  # pasta de NFS-e do usuario, montada pelo docker-compose (NFSE_PASTA_DANFSE)
+
+
+def pasta_danfse() -> str | None:
+    """Caminho (no Windows) da pasta de NFS-e, se configurada e montada. Nota de TESTE nunca vai para la."""
+    host = os.environ.get("NFSE_PASTA_DANFSE", "").strip()
+    return host if host and PASTA_DANFSE.is_dir() and nfse.ambiente() == "producao" else None
+
+
+def salvar_danfse(c, chave: str, xml: str, cliente, animais) -> str:
+    """Gera o PDF e grava na pasta como Cliente_Paciente_AAAAMMDD.pdf (_2, _3... se ja existir). Devolve o nome."""
+    nome = danfse.salvar_na_pasta(PASTA_DANFSE, danfse.nome_padrao(cliente, animais, xml), danfse.gerar(xml))
+    repo.marcar_danfse_salvo(c, chave, nome)
+    return nome
+
+
+def bloco_danfse(c, ids: list[str], amb: str, visivel: pd.DataFrame):
+    """PDF (DANFSe) das selecionadas que ja foram emitidas pelo app. Gerado aqui a partir do XML (danfse.py): a API
+    de PDF do governo foi suspensa pela NT 008/2026. Baixar (1 nota = PDF; varias = ZIP) ou salvar na pasta de NFS-e."""
+    notas = repo.xmls_nfse(c, ids, amb)
+    if not notas:
+        return
+    pasta = pasta_danfse()
+    faltam = [n for n in notas if not n["DanfseArquivo"]]
+    if pasta and faltam:
+        if st.button(f"💾 Salvar DANFSe na pasta ({len(faltam)})", use_container_width=True, key="nf_danfse_pasta"):
+            info = visivel.set_index("PagamentoId")
+            nomes = [salvar_danfse(c, n["ChaveAcesso"], n["XmlNFSe"], info.at[n["PagamentoId"], "NomeCliente"],
+                                   info.at[n["PagamentoId"], "Animais"]) for n in faltam]
+            avisar(f"Salvo(s) em {pasta}:  \n" + "  \n".join(f"📁 {x}" for x in nomes))
+            recarregar()
+    elif pasta:
+        st.caption("DANFSe já salvo na pasta: " + ", ".join(n["DanfseArquivo"] for n in notas))
+    try:
+        arquivos = [(danfse.nome_arquivo(n["XmlNFSe"]), danfse.gerar(n["XmlNFSe"])) for n in notas]
+    except Exception as e:  # noqa: BLE001 - um XML estranho nao pode derrubar a aba
+        st.error(f"Não consegui gerar o DANFSe: {type(e).__name__}: {e}")
+        return
+    if len(arquivos) == 1:
+        nome, dados, mime = arquivos[0][0], arquivos[0][1], "application/pdf"
+    else:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for nome_pdf, pdf in arquivos:
+                z.writestr(nome_pdf, pdf)
+        nome, dados, mime = f"DANFSe_{len(arquivos)}_notas.zip", buf.getvalue(), "application/zip"
+    st.download_button(f"📄 Baixar DANFSe ({len(arquivos)})", dados, file_name=nome, mime=mime,
+                       use_container_width=True, key="nf_danfse")
 
 
 def bloco_emissao_nfse(c, visivel: pd.DataFrame, ids: list[str]):
@@ -577,6 +772,7 @@ def bloco_emissao_nfse(c, visivel: pd.DataFrame, ids: list[str]):
         return
     amb = nfse.ambiente()
     teste = amb == "restrita"
+    bloco_danfse(c, ids, amb, visivel)
     rotulo = f"🧾 Emitir NFS-e ({len(ids)})" + (" — TESTE" if teste else "")
     if st.button(rotulo, use_container_width=True, key="nf_emitir"):
         st.session_state["nf_emitir_ids"] = ids
@@ -598,6 +794,11 @@ def bloco_emissao_nfse(c, visivel: pd.DataFrame, ids: list[str]):
                 quem = f"{p['NomeCliente']} ({repo.brl(p['Valor'])})"
                 if r.status == "EMITIDA":
                     linhas.append(f"✅ {quem}: NFS-e nº {r.numero_nfse}")
+                    if pasta_danfse() and r.xml_nfse:
+                        try:  # a nota ja saiu: falha ao salvar o PDF so vira aviso (da para salvar depois pelo botao)
+                            linhas[-1] += f" · 📁 {salvar_danfse(c, r.chave, r.xml_nfse, p['NomeCliente'], p['Animais'])}"
+                        except Exception as e:  # noqa: BLE001
+                            linhas[-1] += f" · ⚠️ PDF não salvo na pasta ({type(e).__name__}): use “Salvar DANFSe na pasta”"
                 elif r.status == "INCERTA":
                     linhas.append(f"⏳ {quem}: sem resposta do governo; use “Verificar pendentes” — {'; '.join(r.erros)}")
                 else:
@@ -674,7 +875,43 @@ def aba_notas_fiscais(c):
             repo.marcar_nf_emitida(c, pid, False)
         avisar(f"NF desmarcada em {len(ids)} pagamento(s).")
         recarregar()
+    bloco_tomador(c, visivel, ids)
     bloco_emissao_nfse(c, visivel, ids)
+
+
+def bloco_tomador(c, visivel: pd.DataFrame, ids: list[str]):
+    """NF em nome de outra pessoa/empresa (CPF ou CNPJ diferente do cadastro), so para NF ainda nao emitida."""
+    sel = visivel[visivel["PagamentoId"].isin(ids) & visivel["NFEmitidaEm"].isna()]
+    if sel.empty:
+        return
+    with st.expander(f"✏️ Trocar tomador — NF em nome de outra pessoa ({len(sel)})"):
+        st.caption("Quando a nota sai no CPF/CNPJ e nome de quem pagou, não do tutor cadastrado no Simples Vet. "
+                   "Vale só para estes pagamentos (a NF vira “com CPF”); marque a caixa para virar o padrão do "
+                   "cliente nos próximos pagamentos. Nota já emitida não muda.")
+        # chave por selecao + versao: depois de salvar, os campos voltam vazios (ver limpar_conciliacao)
+        k = f"{abs(hash(tuple(sorted(sel['PagamentoId']))))}_{st.session_state.get('nf_tom_versao', 0)}"
+        with st.form(f"nf_tomador_{k}", border=False):
+            t1, t2 = st.columns([1, 2])
+            doc = t1.text_input("CPF ou CNPJ", placeholder="000.000.000-00", key=f"nf_tom_doc_{k}")
+            nome = t2.text_input("Nome / razão social na NF", key=f"nf_tom_nome_{k}")
+            padrao = st.checkbox("Usar também como padrão do(s) cliente(s)", key=f"nf_tom_padrao_{k}")
+            k1, k2 = st.columns(2)
+            salvar = k1.form_submit_button("Salvar tomador", type="primary", use_container_width=True)
+            voltar = k2.form_submit_button("Voltar ao nome/CPF do cadastro", use_container_width=True)
+        if salvar or voltar:
+            d, n = (doc, nome) if salvar else (None, None)
+            try:
+                trocados = sum(repo.definir_tomador_pagamento(c, pid, d, n) for pid in sel["PagamentoId"])
+                if padrao:
+                    for cod in sel["CodigoCliente"].dropna().unique():
+                        repo.definir_tomador_padrao(c, int(cod), d, n)
+            except ValueError as erro:
+                st.error(str(erro))
+            else:
+                st.session_state["nf_tom_versao"] = st.session_state.get("nf_tom_versao", 0) + 1
+                avisar(f"Tomador de {trocados} NF(s): " + (n.strip() if salvar else "nome/CPF do cadastro")
+                       + (" (e padrão do cliente)." if padrao else "."))
+                recarregar()
 
 
 # ---------------------------------------------------------------- aba: conciliação
@@ -703,7 +940,8 @@ def nf_pagamento(linha) -> str:
     tipo = tipo_nf(linha["NotaFiscal"])
     if not tipo:
         return ""
-    return f"{tipo} — {'emitida' if pd.notna(linha['NFEmitidaEm']) else 'pendente'}"
+    quem = em_nome_de(linha)
+    return f"{tipo} — {'emitida' if pd.notna(linha['NFEmitidaEm']) else 'pendente'}" + (f" · em nome de {quem}" if quem else "")
 
 
 def aba_conciliacao(c):
@@ -747,12 +985,30 @@ def aba_conciliacao(c):
                 help="Grava esta escolha no cadastro do cliente (aba Contatos) para vir preenchida nos próximos "
                      "pagamentos." + (" Este cliente ainda não tem contato: o contato é criado." if novo else ""))
             col_padrao.caption("NF padrão hoje: " + (repo.rotulo_nf(nf_padrao) or "sem NF") if cli is not None else "")
+
+            # NF em nome de outra pessoa (filha, marido, empresa): o padrao do cliente ou digitado aqui
+            tom_padrao = cli["TomadorPadraoNome"] if cli is not None and isinstance(cli["TomadorPadraoNome"], str) else None
+            usar_tom_padrao = False
+            if tom_padrao:
+                usar_tom_padrao = st.checkbox(
+                    f"NF em nome de **{tom_padrao}** ({cli['TomadorPadraoDocMascarado']}), o padrão deste cliente",
+                    value=True, key=cc(f"cc_tom_usar_{codigo}"),
+                    help="Só vale com “Fazer NF com CPF”. Desmarque para a NF sair no nome/CPF do cadastro.")
+            with st.expander("NF em nome de outra pessoa (CPF/CNPJ diferente do cadastro)"):
+                t1, t2 = st.columns([1, 2])
+                tom_doc = t1.text_input("CPF ou CNPJ", placeholder="000.000.000-00", key=cc("cc_tom_doc"))
+                tom_nome = t2.text_input("Nome / razão social na NF", key=cc("cc_tom_nome"))
+                tom_salvar = st.checkbox("Usar como padrão deste cliente", key=cc("cc_tom_padrao"))
             enviar = st.form_submit_button("Registrar pagamento", type="primary")
 
         if enviar:
             try:
                 nf = repo.nf_do_rotulo(nf_rotulo)
-                repo.registrar_pagamento(c, data_pag, valor_pag, nome_extrato, forma_pag, codigo, observacao, nf)
+                repo.registrar_pagamento(c, data_pag, valor_pag, nome_extrato, forma_pag, codigo, observacao, nf,
+                                         tomador_doc=tom_doc, tomador_nome=tom_nome,
+                                         usar_tomador_padrao=usar_tom_padrao)
+                if tom_salvar and (tom_doc.strip() or tom_nome.strip()):  # caixa marcada sem dados nao apaga o padrao
+                    repo.definir_tomador_padrao(c, codigo, tom_doc, tom_nome)
             except ValueError as erro:
                 st.error(str(erro))
             else:
@@ -900,6 +1156,7 @@ ABAS = {
     "Notas fiscais": lambda c, ciclo: aba_notas_fiscais(c),
     "Conciliação": lambda c, ciclo: aba_conciliacao(c),
     "Contatos": lambda c, ciclo: aba_contatos(c),
+    "Outras mensagens": aba_outras_mensagens,
     "Mensagens": aba_mensagens,
     "Histórico": aba_historico,
 }

@@ -10,3 +10,6 @@ signxml==5.4.0
 cryptography==51.0.1
 requests==2.34.2
 requests-pkcs12==1.27
+# DANFSe (danfse.py): PDF + QR Code gerados no app (API de PDF do governo suspensa pela NT 008/2026)
+# 4.x de proposito: o 5.x exige pillow>=13 e o streamlit 1.40.2 (fixado) exige pillow<12
+reportlab==4.2.5

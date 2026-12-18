@@ -1,7 +1,9 @@
 # App de cobranca (Streamlit) - compose separado do Airflow de proposito (o Airflow sobe/desce todo dia;
 # o app fica disponivel quando voce quiser cobrar), como o Metabase.
 #
-# Subir:      docker compose up -d --build     (dentro desta pasta)
+# Subir:      powershell -ExecutionPolicy Bypass -File scripts\subir_cobranca.ps1 [-Build]   (da raiz do repo)
+#             (le NFSE_AMBIENTE/NFSE_PFX_PASSWORD do registro; um "docker compose up -d" num terminal antigo
+#             sobe sem elas e volta a NFS-e para o modo teste)
 # Acessar:    http://localhost:8501
 # Derrubar:   docker compose down
 # Testes:     docker compose run --rm cobranca python tests/test_repo.py
@@ -27,8 +29,13 @@ services:
       NFSE_PFX_PASSWORD: ${NFSE_PFX_PASSWORD:-}
       NFSE_PFX_PATH: /run/secrets/nfse_certificado.pfx
       NFSE_PRESTADOR_PATH: /run/secrets/nfse_prestador.json
+      # pasta do Windows onde o DANFSe e salvo (Cliente_Paciente_AAAAMMDD.pdf); vazia = salvar na pasta desligado
+      NFSE_PASTA_DANFSE: ${NFSE_PASTA_DANFSE:-}
     volumes:
       - ../../credential/cobranca-app.json:/run/secrets/cobranca-app.json:ro
       # certificado e-CNPJ A1 (.pfx) e dados fixos do prestador: fora do git, so-leitura
       - ../../credential/nfse_certificado.pfx:/run/secrets/nfse_certificado.pfx:ro
       - ../../credential/nfse_prestador.json:/run/secrets/nfse_prestador.json:ro
+      # pasta de NFS-e (leitura e escrita: o app grava o PDF la). O caminho vem de variavel do Windows para nao
+      # ficar no repo publico; sem ela monta uma pasta vazia em files/ (gitignorada) e o app nao salva nada.
+      - ${NFSE_PASTA_DANFSE:-../../files/danfse_desligado}:/danfse
