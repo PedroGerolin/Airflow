@@ -137,8 +137,8 @@ def montar_tabela(fila: pd.DataFrame) -> pd.DataFrame:
         "Como chamar": fila["NomeContato"],
         "WhatsApp": fila["TelefoneWhatsapp"].map(repo.formatar_telefone),
         "Sessões": fila["QtdSessoes"],
-        "Total em aberto": fila["TotalEmAberto"].map(repo.brl),
-        "Desde": fila["MesMaisAntigo"].map(lambda d: f"{d:%m/%Y}" if pd.notna(d) else ""),
+        "Total em aberto": fila["TotalEmAberto"].astype(float),
+        "Desde": pd.to_datetime(fila["MesMaisAntigo"]),
         "Estado": fila.apply(estado_legivel, axis=1),
         "Avisos": fila.apply(avisos_da_linha, axis=1),
     })
@@ -214,7 +214,7 @@ def aba_fila(c, ciclo):
         st.info("Nenhum cliente com esses filtros.")
         return
 
-    evento = st.dataframe(montar_tabela(visiveis), hide_index=True, use_container_width=True,
+    evento = st.dataframe(formatada(montar_tabela(visiveis), dinheiro=["Total em aberto"], mes_ano=["Desde"]), hide_index=True, use_container_width=True,
                           on_select="rerun", selection_mode="multi-row",
                           key=f"fila_{mostrar_inc}_{len(escolhidos)}_{dias_min}")
     linhas = evento.selection.rows
@@ -366,12 +366,12 @@ def detalhe_cliente(c, linha):
         st.markdown("**Sessões em aberto**")
         s = _sessoes(c, codigo).copy()
         s["Parcial"] = s["Parcial"].map(lambda p: "sim" if p else "")
-        s["Valor"] = s["Valor"].map(repo.brl)
-        s["DataSessao"] = s["DataSessao"].map(lambda d: f"{d:%d/%m/%Y}")
+        s["Valor"] = s["Valor"].astype(float)
+        s["DataSessao"] = pd.to_datetime(s["DataSessao"])
         # pelo NOME, nao pela posicao: a consulta ganhou a coluna Sexo (07/12/2026) e o renomear por posicao quebrou
         s = s[["DataSessao", "NomeAnimal", "ProdutoServico", "Valor", "Parcial"]].rename(columns={
             "DataSessao": "Data", "NomeAnimal": "Animal", "ProdutoServico": "Serviço", "Parcial": "Baixa parcial"})
-        st.dataframe(s, hide_index=True, use_container_width=True)
+        st.dataframe(formatada(s, dinheiro=["Valor"], datas=["Data"]), hide_index=True, use_container_width=True)
         if linha["OrigemContato"] == "CADASTRO":
             st.caption("O contato abaixo ainda vem do cadastro do sistema. Salve para gravá-lo no app.")
 
@@ -624,12 +624,13 @@ def aba_outras_mensagens(c, ciclo):
         "Cliente": v["NomeCliente"], "Pets": pets_txt, "Como chamar": v["NomeContato"],
         "WhatsApp": v["TelefoneWhatsapp"].map(repo.formatar_telefone),
         "Ranking": v["RankingABC"].fillna(""),
-        "Último atendimento": v["UltimoAtendimento"].map(lambda d: f"{d:%d/%m/%Y}" if pd.notna(d) else ""),
+        "Último atendimento": pd.to_datetime(v["UltimoAtendimento"]),
         "Autorizou imagem": v["AutorizouImagem"].map(lambda b: "sim" if b else ""),
-        "Recebeu esta mensagem": v["UltimoEnvioMensagem"].map(fmt_dt),
+        "Recebeu esta mensagem": v["UltimoEnvioMensagem"],
     })
     st.caption(f"{len(v)} cliente(s)")
-    evento = st.dataframe(tabela, hide_index=True, use_container_width=True, on_select="rerun",
+    evento = st.dataframe(formatada(tabela, datas=["Último atendimento"], data_hora=["Recebeu esta mensagem"]),
+                          hide_index=True, use_container_width=True, on_select="rerun",
                           selection_mode="multi-row", key=f"av_tab_{nome_msg}_{meses}_{rankings}_{sem_autorizacao}_{nao_receberam}_{busca}")
     linhas = evento.selection.rows
     if not linhas:
@@ -672,6 +673,20 @@ def nf_historico(linha) -> str:
     return f"{'com CPF' if nf == 'COM_CPF' else 'sem CPF'} — {'emitida' if linha['NFEmitida'] else 'NÃO emitida'}"
 
 
+def fmt_data(d, formato: str = "%d/%m/%Y") -> str:
+    return "" if d is None or pd.isna(d) else f"{d:{formato}}"
+
+
+def formatada(df: pd.DataFrame, dinheiro=(), datas=(), data_hora=(), mes_ano=()):
+    """Tabela com data e dinheiro ainda como DATA e NUMERO por baixo (a ordenacao ao clicar no cabecalho fica certa)
+    e so a EXIBICAO no padrao brasileiro (05/12/2026, R$ 1.234,50), via Styler do pandas. Antes as colunas viravam texto
+    (f"{d:%d/%m/%Y}", repo.brl) e o grid ordenava letra a letra: "05/12" antes de "28/11", "R$ 1.200" antes de "R$ 90".
+    O column_config do Streamlit nao tem formato de real com virgula, por isso o Styler."""
+    fmts = {col: repo.brl for col in dinheiro} | {col: fmt_data for col in datas} \
+        | {col: fmt_dt for col in data_hora} | {col: (lambda d: fmt_data(d, "%m/%Y")) for col in mes_ano}
+    return df.style.format({k: v for k, v in fmts.items() if k in df.columns}, na_rep="")
+
+
 def status_nf(emitida_em) -> str:
     return f"Emitida em {fmt_dt(emitida_em)[:5]}" if pd.notna(emitida_em) else "Pendente"
 
@@ -699,10 +714,10 @@ def em_nome_de(linha) -> str:
 
 def montar_tabela_nf(nf: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({
-        "Data do pagamento": nf["Data"].map(lambda d: f"{d:%d/%m/%Y}"),
+        "Data do pagamento": pd.to_datetime(nf["Data"]),
         "Cliente": nf["NomeCliente"],
         "Animais": nf["Animais"].fillna("").str.replace(", ", " / ", regex=False),
-        "Valor": nf["Valor"].map(repo.brl),
+        "Valor": nf["Valor"].astype(float),
         "Forma": nf["FormaPagamento"],
         "NF": nf["NotaFiscal"].map(tipo_nf),
         "NF em nome de": nf.apply(em_nome_de, axis=1),
@@ -855,7 +870,7 @@ def aba_notas_fiscais(c):
         st.success("Nenhuma NF pendente com esses filtros. 🎉" if so_pendentes else "Nenhum pagamento com esses filtros.")
         return
 
-    evento = st.dataframe(montar_tabela_nf(visivel), hide_index=True, use_container_width=True,
+    evento = st.dataframe(formatada(montar_tabela_nf(visivel), dinheiro=["Valor"], datas=["Data do pagamento"]), hide_index=True, use_container_width=True,
                           on_select="rerun", selection_mode="multi-row", key=f"nf_{so_pendentes}_{mes}")
     linhas = evento.selection.rows
     if not linhas:
@@ -1026,13 +1041,13 @@ def aba_conciliacao(c):
         return
 
     tabela = pd.DataFrame({
-        "Data": pagtos["Data"].map(lambda d: f"{d:%d/%m/%Y}"), "Valor": pagtos["Valor"].map(repo.brl),
+        "Data": pd.to_datetime(pagtos["Data"]), "Valor": pagtos["Valor"].astype(float),
         "Nome no extrato": pagtos["NomeNoExtrato"], "Forma": pagtos["FormaPagamento"], "Cliente": pagtos["NomeCliente"],
         "Animais": pagtos["Animais"].fillna(""), "Observação": pagtos["Observacao"].fillna(""),
         "Baixa": pagtos["BaixaConfirmadaEm"].map(lambda v: "Confirmada" if pd.notna(v) else "Pendente"),
         "NF": pagtos.apply(nf_pagamento, axis=1),
     })
-    evento = st.dataframe(tabela, hide_index=True, use_container_width=True,
+    evento = st.dataframe(formatada(tabela, dinheiro=["Valor"], datas=["Data"]), hide_index=True, use_container_width=True,
                           on_select="rerun", selection_mode="multi-row", key=f"cc_tabela_{so_pendentes}")
     linhas = evento.selection.rows
     if not linhas:
@@ -1074,7 +1089,8 @@ def aba_conciliacao(c):
         with st.container(border=True):
             st.warning(f"Excluir {len(ids)} pagamento(s)? Use para registro duplicado ou feito por engano. "
                        "Some da conciliação e da aba Notas fiscais.")
-            st.dataframe(escolhidos[["Data", "Valor", "Cliente", "Animais", "Forma", "NF"]], hide_index=True,
+            st.dataframe(formatada(escolhidos[["Data", "Valor", "Cliente", "Animais", "Forma", "NF"]], dinheiro=["Valor"],
+                                   datas=["Data"]), hide_index=True,
                          use_container_width=True)
             e1, e2 = st.columns(2)
             if e1.button("Confirmar exclusão", type="primary", use_container_width=True, key="cc_excluir_sim"):
@@ -1114,11 +1130,11 @@ def aba_historico(c, ciclo):
         tabela = pd.DataFrame({
             "Cliente": h["NomeCliente"],
             "Envios": h["QtdEnvios"],
-            "1ª cobrança": h["PrimeiraCobrancaEm"].map(fmt_dt),
-            "Última": h["UltimaCobrancaEm"].map(fmt_dt),
+            "1ª cobrança": h["PrimeiraCobrancaEm"],
+            "Última": h["UltimaCobrancaEm"],
             "Última mensagem": h["UltimaMensagem"].fillna(""),
-            "Valor cobrado": h["ValorCobrado"].map(lambda v: repo.brl(v) if pd.notna(v) else ""),
-            "Devia ao encerrar": h["EmAbertoNoFechamento"].map(repo.brl),
+            "Valor cobrado": h["ValorCobrado"].astype(float),
+            "Devia ao encerrar": h["EmAbertoNoFechamento"].astype(float),
             "Resultado": h["SituacaoFinal"].map({"QUITADO": "Quitou", "EM_ABERTO": "Ainda devia"}),
             "NF": h.apply(nf_historico, axis=1),
             "Marcações": h.apply(lambda r: ", ".join(x for x, ativo in (("não cobrar no ciclo", r["NaoCobrarNoCiclo"]),
@@ -1126,7 +1142,8 @@ def aba_historico(c, ciclo):
         })
         if not len(precisam_nf):
             tabela = tabela.drop(columns="NF")
-        st.dataframe(tabela, hide_index=True, use_container_width=True)
+        st.dataframe(formatada(tabela, dinheiro=["Valor cobrado", "Devia ao encerrar"], data_hora=["1ª cobrança", "Última"]),
+                     hide_index=True, use_container_width=True)
         st.caption(f"Foto gravada ao iniciar o ciclo seguinte ({fmt_dt(h['FechadoEm'].iloc[0])}). "
                    "Ela não muda depois: é o retrato de como o ciclo terminou.")
     elif mes == ciclo:
@@ -1140,9 +1157,10 @@ def aba_historico(c, ciclo):
     if env.empty:
         st.caption("Nenhum envio registrado neste ciclo.")
         return
-    st.dataframe(pd.DataFrame({
-        "Quando": env["EnviadoEm"].map(fmt_dt), "Cliente": env["NomeCliente"], "Mensagem": env["MensagemNome"],
-        "Valor": env["ValorNoEnvio"].map(repo.brl)}), hide_index=True, use_container_width=True)
+    st.dataframe(formatada(pd.DataFrame({
+        "Quando": env["EnviadoEm"], "Cliente": env["NomeCliente"], "Mensagem": env["MensagemNome"],
+        "Valor": env["ValorNoEnvio"].astype(float)}), dinheiro=["Valor"], data_hora=["Quando"]),
+        hide_index=True, use_container_width=True)
     with st.expander("Ver os textos enviados"):
         for _, e in env.iterrows():
             st.markdown(f"**{e['NomeCliente']}** · {e['MensagemNome']} · {fmt_dt(e['EnviadoEm'])}")

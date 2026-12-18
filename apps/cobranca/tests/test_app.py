@@ -148,7 +148,10 @@ def test_aba_notas_fiscais_lista_pagamento_com_nf():
             if not tabelas:   # nada com esses filtros: a aba mostra um aviso no lugar da tabela
                 return pd.DataFrame(columns=["Status NF"])
             t = tabelas[0]
-            return t[t["Valor"] == repo.brl(77.7)]
+            # por baixo o valor e NUMERO e a data e DATA (so a exibicao e "R$ 77,70"/"dd/mm/aaaa"): assim o grid ordena certo
+            assert pd.api.types.is_numeric_dtype(t["Valor"]), "Valor como numero (ordenar por valor)"
+            assert pd.api.types.is_datetime64_any_dtype(t["Data do pagamento"]), "Data como data (ordenar por data)"
+            return t[(t["Valor"] - 77.7).abs() < 0.001]
 
         at = _ir(_app().run(), "Notas fiscais")
         assert not at.exception, at.exception
