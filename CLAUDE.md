@@ -189,7 +189,7 @@ montada só-leitura, `restart: unless-stopped`. Subir: `cd apps/cobranca && dock
 `docker compose run --rm cobranca python tests/test_repo.py` e `.../test_app.py` (AppTest; mexem só em dado de
 mentira, limpam no `finally` e pulam se já existir ciclo real). Versão do Streamlit fixada em `requirements.txt`.
 Abas: **Fila** (ações em massa, envio), **Notas fiscais**, **Conciliação**, **Contatos** (edição em tabela, com animais e NF padrão),
-**Mensagens** (modelos editáveis + prévia), **Histórico**. **As abas são um `st.radio` horizontal (chave `aba`), não `st.tabs`** (04/11/2026):
+**Outras mensagens** (envio do que não é cobrança, para qualquer cliente; ver abaixo), **Mensagens** (modelos editáveis + prévia), **Histórico**. **As abas são um `st.radio` horizontal (chave `aba`), não `st.tabs`** (04/11/2026):
 o `st.tabs` executava as 6 abas a cada interação (lento: cada campo refazia as consultas de todas) e voltava para a primeira quando algo
 acima mudava. Só a aba escolhida roda, e entrar na Conciliação ou registrar um pagamento limpa o formulário: `limpar_conciliacao`
 incrementa `cc_versao`, que vai no fim da chave de cada campo (`cc("cc_valor")` → `cc_valor_v3`). **Apagar a chave do `session_state`
@@ -198,9 +198,16 @@ nova = widget novo. Nos testes, `_cc(at, "cc_valor")` dá a chave atual. Nos tes
 (trata o valor como lista e quebra a string letra por letra) — por isso não é segmented_control.
 **Envio (v2, no ar desde 21/09/2026)**: selecionar clientes na fila → escolher a mensagem → "Preparar" → painel com o texto, o link do **WhatsApp Web** (`web.whatsapp.com/send?phone=…&text=…`; o `wa.me` tentava abrir o app de computador antes e o usuário usa a conta Business no navegador) e
 "Marcar como enviado" (**só esse botão grava em `envios`**; abrir o link não grava). "Desfazer" apaga o último envio do cliente no ciclo —
-única exceção a "envios só recebe inserção". Marcadores: `{nome_contato} {nome_cliente} {animais} {mes} {lista_sessoes} {total}` (**sem `{pix}`**:
+única exceção a "envios só recebe inserção". Marcadores: `{nome_contato} {nome_cliente} {animais} {do_pet} {o_pet} {mes} {lista_sessoes} {total}`
+(`{do_pet}` = "do Thor e da Mel", `{o_pet}` = "o Thor e a Mel", pelo `animals.Sexo`; sem sexo: "de Rex"/"Rex") (**sem `{pix}`**:
 decisão do usuário, ele manda a chave pelo WhatsApp; `configuracoes` existe e está sem uso). URL do link acima de ~1800 caracteres vai sem
 texto (o app mostra o texto para copiar). Testes de gravação usam cliente `-1`, mês `1999-01` e uma cópia descartável de `mensagens`.
+**Mensagens que não são cobrança** (07/12/2026, `gcp_setup/sql/13_outras_mensagens.sql`): `mensagens.Tipo` = `COBRANCA` (NULL) ou `OUTRA`.
+**Nunca mandar mensagem que não é cobrança pela Fila**: a view `cobranca_pendencias` conta QUALQUER envio do ciclo como cobrança (o cliente
+vira `COBRADO`) e ele entra na foto do ciclo. As do tipo `OUTRA` não aparecem na Fila; saem pela aba **Outras mensagens**: todo cliente do
+cadastro com pet **vivo** (devendo ou não, menos incobráveis), filtros último atendimento (padrão 6 meses), Ranking ABC, "ainda não autorizou
+imagem" (tag) e "ainda não recebeu esta mensagem"; mesmo painel de envio. Envios vão para `envios_avulsos` (nunca `envios`; "Desfazer" apaga o
+último). Nelas `{animais}`/`{do_pet}` = todos os pets vivos (falecidos nunca entram); `{mes}`/`{lista_sessoes}`/`{total}` não existem.
 **Conciliação de pagamentos** (`conciliacao_pagamentos`, aba "Conciliação", desde 05/10/2026): substitui a
 planilha onde o usuário batia o extrato bancário e os comprovantes de cartão repassados na clínica contra o
 Simples Vet. **Sem vínculo a venda específica** — um pagamento pode cobrir várias sessões/animais; controla
@@ -238,8 +245,34 @@ pendentes"). Nunca emite 2× o mesmo pagamento no mesmo ambiente. Segredos em `c
 - `nfse_xsd/producao/tiposSimples_v1.01.xsd` tem **um ajuste local** (série: o governo escreveu `^…$`, que em XSD é literal).
 - A DPS de produção do app foi conferida campo a campo contra 2 notas reais do site: idêntica (fora `dhEmi`/`verAplic`).
 - Código de serviço `080201`/`003` ("instrução/treinamento") **confirmado pelo usuário em 06/12/2026**: é esse mesmo.
-- **Pendências antes da 1ª nota real**: usuário testar o botão na restrita; 1ª nota real acompanhada; DANFSe (PDF) não
-  testado (404 na restrita).
+- **EM PRODUÇÃO desde 07/12/2026**: testes na restrita ok (sem CPF e com CPF), depois `NFSE_AMBIENTE=producao` gravado como
+  variável do Windows e container recriado. **1ª nota real: NFS-e nº 51** (série 1, DPS 1, `cStat 100`), marcada emitida sozinha.
+  Com a produção ligada, o teste online de `tests/test_nfse.py` é pulado (só roda em restrita). Voltar ao teste: apagar a
+  variável (`SetEnvironmentVariable("NFSE_AMBIENTE", $null, "User")`) e `docker compose up -d`.
+- **Subir/recriar o app SEMPRE com `scripts/subir_cobranca.ps1`** (`-Build` reconstrói): ele lê `NFSE_AMBIENTE` e
+  `NFSE_PFX_PASSWORD` do registro. `docker compose up -d` num terminal aberto antes das variáveis existirem sobe sem
+  elas e **volta para o modo teste** (aconteceu em 07/12/2026).
+- **DANFSe (PDF) gerado pelo app** (`danfse.py`, desde 07/12/2026): a API do governo (`adn.nfse.gov.br/danfse`) foi
+  **suspensa em 03/08/2026 pela NT SE/CGNFS-e 008/2026 v1.02** (responde 503); desde então o emissor gera o PDF a partir
+  do XML, no modelo do Anexo I da NT. Aba Notas fiscais → selecionar notas emitidas pelo app → "📄 Baixar DANFSe" (1 = PDF,
+  várias = ZIP). Só imprime o que está no XML (`nfse_emissoes.XmlNFSe`); notas emitidas pelo site não têm XML no app.
+  Desvios conscientes: Helvetica no lugar de Arial/MS Sans Serif, sem canhoto (opcional), sem marca d'água CANCELADA (o app
+  não cancela). Logo oficial em `danfse_logo.png`. `reportlab` fixado em 4.2.5: o 5.x exige pillow>=13 e o Streamlit 1.40.2
+  exige pillow<12. Testes: `tests/test_danfse.py` (offline, nota fictícia; `gerar(..., comprimir=False)` deixa o texto
+  legível nos bytes).
+- **DANFSe salvo direto na pasta do usuário** (07/12/2026): ao emitir em **produção**, o app grava o PDF na pasta da
+  variável do Windows `NFSE_PASTA_DANFSE` (montada em `/danfse`, leitura e escrita; o caminho não fica no repo público)
+  com o padrão que o usuário já usava: `Cliente_Paciente_AAAAMMDD.pdf` (primeiro nome do tutor e do animal, sem acento,
+  Capitalizado, vários animais com hífen, data de emissão). **Nunca sobrescreve** (`_2`, `_3`...).
+  `nfse_emissoes.DanfseArquivo` (`gcp_setup/sql/11_danfse_arquivo.sql`) lembra o que já foi salvo. Botão "💾 Salvar DANFSe na
+  pasta" para notas já emitidas. Nota de teste nunca vai para a pasta. Falha ao salvar não desfaz a emissão (vira aviso).
+- **NF em nome de outra pessoa/empresa** (07/12/2026, `gcp_setup/sql/12_tomador_alternativo.sql`): quando a nota sai no
+  CPF/CNPJ de quem pagou e não do tutor. `conciliacao_pagamentos.TomadorDoc`/`TomadorNome` vale na emissão (NULL = cadastro);
+  `contatos.TomadorPadraoDoc`/`Nome` é o **tomador padrão** (pré-preenche, como a NF padrão; copiado no próprio `INSERT`, o
+  documento não passa pelo app). Na tela: expander no formulário da Conciliação e "✏️ Trocar tomador" na aba Notas fiscais
+  (só NF não emitida; "Voltar ao nome/CPF do cadastro" desfaz). CPF **e CNPJ**, com dígito verificador
+  (`nfse.documento_valido`); na tela o CPF aparece mascarado no SQL (`***.982.247-**`), o CNPJ inteiro. Não se corrige no
+  Simples Vet (o cadastro é do tutor). O nome do DANFSe na pasta continua sendo o do **tutor** do cadastro.
 **Backup das tabelas do app**: tarefa `backup_tabelas_do_app` da DAG (ramo paralelo) exporta `FisioVet_App` em Parquet para
 `gs://gerolin_etl/_backup/FisioVet_App/AAAA-MM-DD/` a cada execução (retenção 90 dias por regra de ciclo de vida; restauração testada —
 ver `gcp_setup/README.md`, seção 5). Essas tabelas são o trabalho do usuário e não são refeitas pelo pipeline. A lista é fixa
@@ -261,6 +294,38 @@ no sistema). `cobranca_pendencias.NomeCliente` usa `clients.Nome` com fallback p
 21/09/2026: venda do dia ainda aberta no sistema). As views de cobrança olham só `Aberto`/`Baixa parcial`; se um
 `Em atendimento` de mês fechado aparecer, ele ficaria fora da fila — vigiar. `faturamento_cliente.ValorEmAberto`
 também só soma `Aberto` (ignora `Baixa parcial`; pendente de ajuste).
+
+## Marketing / Instagram (desde 07/12/2026)
+
+O Instagram da clínica (`@mvdeboraturini`) é tocado **fora deste repo** (calendário, textos e artes ficam numa
+planilha do Claude); aqui entra só o que depende dos dados. **Autorização de uso de imagem e @ do tutor ficam
+em `clients.Tags`** — campo livre do Simples Vet, quase vazio (5 usos em 3.121 clientes), marcado à mão no
+sistema e lido daqui:
+
+- `AUTORIZA-IMAGEM` (maiúsculo, sem acento) = o tutor autorizou publicar foto/vídeo do animal dele. Revogou →
+  **tirar a tag**.
+- `IG:@usuario` = @ do tutor, para marcar nos posts. Sem espaço depois dos dois-pontos.
+- Campo multivalorado por vírgula: `AUTORIZA-IMAGEM,IG:@mariasilva`.
+- Leitura: `REGEXP_CONTAINS(UPPER(Tags), r'AUTORIZA-IMAGEM')` e
+  `REGEXP_EXTRACT(Tags, r'(?i)IG:\s*@?([A-Za-z0-9._]+)')`.
+- **Nunca usar `animals.Tags`** para isso: lá já convivem pacote de sessões, condição clínica, alergia, raça,
+  convênio e nome de profissional, tudo separado por vírgula — e é informação clínica.
+- A tag **não guarda data nem revogação**. A prova do consentimento é a **conversa do WhatsApp exportada**
+  (LGPD art. 8º: o ônus de provar é de quem publica; autorização genérica é nula, §4º; revogável a qualquer
+  tempo, §5º). A tag é só o filtro de quem pode aparecer.
+- Pedido de autorização sai pelo **mesmo número de cobrança**, pelo modelo `Autorização de imagem` (tipo `OUTRA`)
+  na aba **Outras mensagens** do app — **nunca pela Fila** (lá o envio contaria como cobrança; ver seção Cobrança).
+  Mensagem separada da cobrança (misturado, o "autorizo" fica ambíguo). Usa `{do_pet}` ("do Thor e da Mel").
+
+**Aniversário do pet**: `animals.DataNascimento` (STRING `dd/mm/aaaa`, preenchida em 3.309 de 3.473). Corrigir
+**no Simples Vet**, nunca em planilha — só chega ao BigQuery na próxima exportação manual + run da DAG.
+Cuidados ao usar: filtrar `animals.VivoMorto = 'Vivo'` (existe `Óbito`) e lembrar que **muita data é estimada**
+— concentra no dia 1 (6 em 01/06, 4 em 01/08, 4 em 01/01, 3 em 01/02), então dia 1 não é aniversário confiável
+para post individual. Entre os clientes `Situacao = 'ATIVO'` de `contatos` são ~99 pacientes vivos com data, ou
+~8 por mês: **aniversário vai a stories no dia, e ao feed só um post mensal agrupando os do mês**.
+
+**Quem priorizar**: `clients.RankingABC` já vem preenchido (47 `A`, 45 `B`, 64 `C`). Os pedidos de autorização
+começam pelos `A`, não por todos.
 
 ## Convenções e pontos de atenção
 
