@@ -50,7 +50,7 @@ plugins/
 apps/
   cobranca/   # app Streamlit de cobrança (compose próprio, porta 8501 só em localhost) — ver seção Cobrança
               # (nfse.py + nfse_xsd/: emissão de NFS-e pela API do Emissor Nacional)
-config/requirements.txt   # dependências pip (UTF-16, cuidado ao editar)
+config/requirements.txt   # dependências pip (UTF-8 desde 18/12/2026; era UTF-16 e o Dependabot não o lia)
 credential/                # segredos em arquivo (gitignored): service account GCP, API key
 files/                     # landing zone local de CSV/ORC (gitignored)
 dev/                       # scripts soltos de teste/scratch, não usados por nenhuma DAG (gitignored)
@@ -257,8 +257,8 @@ pendentes"). Nunca emite 2× o mesmo pagamento no mesmo ambiente. Segredos em `c
   do XML, no modelo do Anexo I da NT. Aba Notas fiscais → selecionar notas emitidas pelo app → "📄 Baixar DANFSe" (1 = PDF,
   várias = ZIP). Só imprime o que está no XML (`nfse_emissoes.XmlNFSe`); notas emitidas pelo site não têm XML no app.
   Desvios conscientes: Helvetica no lugar de Arial/MS Sans Serif, sem canhoto (opcional), sem marca d'água CANCELADA (o app
-  não cancela). Logo oficial em `danfse_logo.png`. `reportlab` fixado em 4.2.5: o 5.x exige pillow>=13 e o Streamlit 1.40.2
-  exige pillow<12. Testes: `tests/test_danfse.py` (offline, nota fictícia; `gerar(..., comprimir=False)` deixa o texto
+  não cancela). Logo oficial em `danfse_logo.png`. Desde 18/12/2026: Streamlit 1.68.0, reportlab 5.1.3 e `pillow>=13,<14`
+  fixado no `requirements.txt` (o Streamlit 1.40.2 prendia o pillow abaixo do 12, com ~40 falhas conhecidas). Testes: `tests/test_danfse.py` (offline, nota fictícia; `gerar(..., comprimir=False)` deixa o texto
   legível nos bytes).
 - **DANFSe salvo direto na pasta do usuário** (07/12/2026): ao emitir em **produção**, o app grava o PDF na pasta da
   variável do Windows `NFSE_PASTA_DANFSE` (montada em `/danfse`, leitura e escrita; o caminho não fica no repo público)
@@ -354,6 +354,12 @@ começam pelos `A`, não por todos.
 - **IAM do GCP e Snowflake documentados em** `gcp_setup/README.md` e
   `dags/FisioVet/.dbt/snowflake_setup/` — todo comando novo de permissão/infra deve ser
   registrado lá (o usuário pediu isso explicitamente, pra poder refazer se trocar de conta).
+- **Portas do Airflow só em `127.0.0.1`** (`127.0.0.1:8080`, `127.0.0.1:5555`, desde 18/12/2026): antes, enquanto a
+  atualização rodava, qualquer aparelho do mesmo Wi-Fi abria a tela do Airflow com `airflow`/`airflow`. Manter assim.
+- **Dependências e vulnerabilidades** (avaliado em 18/12/2026 com `pip-audit` num container descartável): o app de cobrança
+  ficou limpo com a atualização acima; o **Airflow 2.10.5 e providers têm dezenas de falhas conhecidas**, quase todas
+  corrigidas só no Airflow 3 (algumas na 2.11.1) — migração planejada como projeto à parte. O Dependabot só passou a ver
+  o `config/requirements.txt` depois da conversão para UTF-8. Reauditar: `pip-audit -r <arquivo> --no-deps --disable-pip`.
 - **Metabase** (`metabase/docker-compose.yaml`, `http://localhost:3000`) roda num compose
   **separado** do Airflow de propósito (o Airflow sobe/desce a cada atualização; o Metabase fica no ar).
   Conecta com credenciais **só-leitura**: BigQuery via SA `metabase-reader` (chave

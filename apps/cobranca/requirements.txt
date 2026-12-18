@@ -1,4 +1,5 @@
-streamlit==1.40.2
+# 1.68.0 em 18/12/2026 (era 1.40.2: 2 alertas do Dependabot e o pillow preso abaixo do 12)
+streamlit==1.68.0
 google-cloud-bigquery>=3.25,<4
 db-dtypes>=1.2,<2
 pyarrow>=15
@@ -11,5 +12,6 @@ cryptography==51.0.1
 requests==2.34.2
 requests-pkcs12==1.27
 # DANFSe (danfse.py): PDF + QR Code gerados no app (API de PDF do governo suspensa pela NT 008/2026)
-# 4.x de proposito: o 5.x exige pillow>=13 e o streamlit 1.40.2 (fixado) exige pillow<12
-reportlab==4.2.5
+reportlab==5.1.3
+# pillow vem com streamlit/reportlab; fixado aqui para o Dependabot enxergar (11.3 tinha ~40 falhas, corrigidas no 13)
+pillow>=13,<14
